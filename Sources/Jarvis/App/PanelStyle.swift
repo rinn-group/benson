@@ -49,6 +49,28 @@ extension View {
     }
 }
 
+struct RunCommandButton: View {
+    let text: String
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let empty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let colors = PanelColors(dark: scheme == .dark)
+        Button(action: action) {
+            Image(systemName: "arrow.up")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(empty ? Color.secondary : .white)
+                .frame(width: 29, height: 29)
+                .background(empty ? colors.line : colors.action, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(empty)
+        .accessibilityLabel("Run command")
+        .help("Run command (Return)")
+    }
+}
+
 struct PanelRowStyle: ButtonStyle {
     let highlight: Color
     @State private var hovered = false

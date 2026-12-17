@@ -231,18 +231,7 @@ public struct SettingsView: View {
                     .font(.system(size: 15))
                     .focused($focusedField, equals: .manualCommand)
                     .onSubmit(runManual)
-                let empty = manualCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                Button(action: runManual) {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(empty ? Color.secondary : .white)
-                        .frame(width: 29, height: 29)
-                        .background(empty ? colors.line : colors.action, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(empty)
-                .accessibilityLabel("Run command")
-                .help("Run command (Return)")
+                RunCommandButton(text: manualCommand, action: runManual)
             }
             .frame(height: 55)
             Divider()
@@ -535,94 +524,94 @@ public struct SettingsView: View {
     }
 
     private var customEndpoint: some View {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 5) {
-                    presetChip("Ollama", url: "http://localhost:11434/v1", model: "qwen2.5vl:7b")
-                    presetChip("LM Studio", url: "http://localhost:1234/v1", model: "local-model")
-                    presetChip("MLX", url: "http://localhost:8080/v1", model: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit")
-                    presetChip("OpenRouter", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-haiku-5-5")
-                    Spacer()
-                    Button {
-                        detectOllamaModels()
-                    } label: {
-                        if isDetectingOllama {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Text("Detect Ollama")
-                                .font(.caption2.weight(.medium))
-                        }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                presetChip("Ollama", url: "http://localhost:11434/v1", model: "qwen2.5vl:7b")
+                presetChip("LM Studio", url: "http://localhost:1234/v1", model: "local-model")
+                presetChip("MLX", url: "http://localhost:8080/v1", model: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit")
+                presetChip("OpenRouter", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-haiku-5-5")
+                Spacer()
+                Button {
+                    detectOllamaModels()
+                } label: {
+                    if isDetectingOllama {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text("Detect Ollama")
+                            .font(.caption2.weight(.medium))
                     }
-                    .controlSize(.mini)
-                    .disabled(isDetectingOllama)
                 }
-                HStack(spacing: 5) {
-                    presetChip(
-                        "Vercel DeepSeek 1k/s",
-                        url: "https://ai-gateway.vercel.sh/v1",
-                        model: "deepseek/deepseek-v4.1-flash-1017-ultrafast"
-                    )
-                    .help("Vercel AI Gateway · deepseek-v4.1-flash-1017-ultrafast (~1,000 tok/s, requires Vercel AI Gateway API key)")
-                    Spacer()
-                }
-                if !ollamaDetectedModels.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
-                            ForEach(ollamaDetectedModels, id: \.self) { model in
-                                Button(model) {
-                                    appState.customBaseURL = "http://localhost:11434/v1"
-                                    appState.customModelID = model
-                                    ollamaStatusNote = "Selected Ollama model: \(model)"
-                                }
-                                .font(.caption2.weight(.medium))
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                        }
-                    }
-                } else if !ollamaStatusNote.isEmpty {
-                    Text(ollamaStatusNote)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                HStack(spacing: 8) {
-                    Text("Base URL")
-                        .frame(width: 84, alignment: .leading)
-                    TextField("http://localhost:11434/v1", text: $appState.customBaseURL)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($focusedField, equals: .customBaseURL)
-                }
-                HStack(spacing: 8) {
-                    Text("Model ID")
-                        .frame(width: 84, alignment: .leading)
-                    TextField("qwen2.5vl:7b", text: $appState.customModelID)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($focusedField, equals: .customModelID)
-                }
-                keyRow(
-                    label: "API Key",
-                    placeholder: "Required for cloud; optional for localhost",
-                    field: .customKey,
-                    isSaved: appState.hasCustomKey,
-                    input: $customKeyInput,
-                    onSave: {
-                        let status = KeychainStore.saveWithStatus(customKeyInput, for: .custom)
-                        if status == errSecSuccess {
-                            customKeyInput = ""
-                            appState.refreshKeychainStatus()
-                            keyStatusNote = "Custom key saved."
-                            dismissFocus()
-                        } else {
-                            keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
-                        }
-                    },
-                    onClear: {
-                        KeychainStore.delete(.custom)
-                        appState.refreshKeychainStatus()
-                        keyStatusNote = "Custom key removed."
-                        dismissFocus()
-                    }
-                )
+                .controlSize(.mini)
+                .disabled(isDetectingOllama)
             }
+            HStack(spacing: 5) {
+                presetChip(
+                    "Vercel DeepSeek 1k/s",
+                    url: "https://ai-gateway.vercel.sh/v1",
+                    model: "deepseek/deepseek-v4.1-flash-1017-ultrafast"
+                )
+                .help("Vercel AI Gateway · deepseek-v4.1-flash-1017-ultrafast (~1,000 tok/s, requires Vercel AI Gateway API key)")
+                Spacer()
+            }
+            if !ollamaDetectedModels.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(ollamaDetectedModels, id: \.self) { model in
+                            Button(model) {
+                                appState.customBaseURL = "http://localhost:11434/v1"
+                                appState.customModelID = model
+                                ollamaStatusNote = "Selected Ollama model: \(model)"
+                            }
+                            .font(.caption2.weight(.medium))
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+            } else if !ollamaStatusNote.isEmpty {
+                Text(ollamaStatusNote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Text("Base URL")
+                    .frame(width: 84, alignment: .leading)
+                TextField("http://localhost:11434/v1", text: $appState.customBaseURL)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .customBaseURL)
+            }
+            HStack(spacing: 8) {
+                Text("Model ID")
+                    .frame(width: 84, alignment: .leading)
+                TextField("qwen2.5vl:7b", text: $appState.customModelID)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .customModelID)
+            }
+            keyRow(
+                label: "API Key",
+                placeholder: "Required for cloud; optional for localhost",
+                field: .customKey,
+                isSaved: appState.hasCustomKey,
+                input: $customKeyInput,
+                onSave: {
+                    let status = KeychainStore.saveWithStatus(customKeyInput, for: .custom)
+                    if status == errSecSuccess {
+                        customKeyInput = ""
+                        appState.refreshKeychainStatus()
+                        keyStatusNote = "Custom key saved."
+                        dismissFocus()
+                    } else {
+                        keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
+                    }
+                },
+                onClear: {
+                    KeychainStore.delete(.custom)
+                    appState.refreshKeychainStatus()
+                    keyStatusNote = "Custom key removed."
+                    dismissFocus()
+                }
+            )
+        }
     }
 
     private var voiceCard: some View {
@@ -712,7 +701,7 @@ public struct SettingsView: View {
                     }
                 } else if appState.sttMode == .openAI {
                     if !appState.hasOpenAIKey {
-                        Text("Add an OpenAI API key above (reuses the same key for gpt-4o-mini-transcribe).")
+                        Text("Add an OpenAI key in Model & API key to use gpt-4o-mini-transcribe.")
                             .font(.caption2)
                             .foregroundStyle(.orange)
                     } else {
