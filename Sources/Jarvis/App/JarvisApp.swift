@@ -5,6 +5,7 @@ import SwiftUI
 public extension Notification.Name {
     static let bensonSettingsPopoverClosed = Notification.Name("com.kenveroworks.benson.settingsPopoverClosed")
     static let bensonOpenSettingsPopover = Notification.Name("com.kenveroworks.benson.openSettingsPopover")
+    static let bensonShowModelSettings = Notification.Name("com.kenveroworks.benson.showModelSettings")
 }
 
 @MainActor
@@ -415,7 +416,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         )
         let host = NSHostingController(rootView: rootView)
         pop.contentViewController = host
-        pop.contentSize = NSSize(width: 444, height: 600)
+        pop.contentSize = SettingsView.panelSize
         self.popover = pop
         PopoverMetricsState.shared.onRequestCloseSettingsPopover = { [weak self] in
             self?.closePopoverAndYieldFocus()
@@ -474,6 +475,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     /// Opens the menu-bar Settings popover programmatically (e.g. from a reply-card "Add Key" button).
     public func openSettingsFromExternal() {
         showPopover()
+        NotificationCenter.default.post(name: .bensonShowModelSettings, object: nil)
     }
 
     private func showPopover() {

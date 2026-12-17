@@ -4,6 +4,17 @@ import XCTest
 @testable import JarvisCore
 
 final class UXUpgradeTests: XCTestCase {
+    func testPanelCountsOnlyPermissionsForSelectedEngine() {
+        var permissions = PermissionStatus()
+        XCTAssertEqual(permissions.missingCount(needsSpeech: false), 3)
+        permissions.microphone = true
+        permissions.accessibility = true
+        permissions.screenRecording = true
+        XCTAssertEqual(permissions.missingCount(needsSpeech: false), 0)
+        XCTAssertEqual(permissions.missingCount(needsSpeech: true), 1)
+        permissions.speechRecognition = true
+        XCTAssertEqual(permissions.missingCount(needsSpeech: true), 0)
+    }
 
     // MARK: - StatusPillController `"Noted"` Acting Label
 
