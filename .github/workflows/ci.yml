@@ -14,7 +14,7 @@ env:
 
 jobs:
   build-and-test:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +38,7 @@ jobs:
 
   preview:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -47,6 +47,7 @@ jobs:
           BENSON_SIGN_IDENTITY: "-"
         run: |
           zsh scripts/build_app.sh
+          lipo -verify_arch arm64 build/Benson.app/Contents/MacOS/Benson
           codesign --verify --deep --strict build/Benson.app
           ditto -c -k --sequesterRsrc --keepParent build/Benson.app Benson.zip
       - uses: actions/upload-artifact@v4
