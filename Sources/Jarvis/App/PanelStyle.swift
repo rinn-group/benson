@@ -14,6 +14,15 @@ enum PanelPage: String, CaseIterable {
     case controls = "Controls & shortcuts"
     case activity = "Activity & usage"
 
+    static func customModelSummary(baseURL: String, model: String, hasKey: Bool) -> String {
+        let name = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, let url = CustomOpenAIClient.resolvedEndpointURL(from: baseURL),
+              (try? CustomOpenAIClient.validateEndpointSecurity(url)) != nil else {
+            return "Set up endpoint"
+        }
+        return hasKey || CustomOpenAIClient.isLocalEndpoint(url) ? name : "Add custom key"
+    }
+
     var icon: String {
         switch self {
         case .model: "cpu"

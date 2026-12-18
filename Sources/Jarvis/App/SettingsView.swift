@@ -111,6 +111,7 @@ public struct SettingsView: View {
             refreshPermissions()
         }
         .onReceive(NotificationCenter.default.publisher(for: .bensonSettingsPopoverClosed)) { _ in
+            page = nil
             openAIInput = ""
             anthropicInput = ""
             customKeyInput = ""
@@ -298,13 +299,22 @@ public struct SettingsView: View {
         case .model:
             switch appState.providerChoice {
             case .custom:
-                return appState.customModelID.isEmpty ? "Set up endpoint" : appState.customModelID
+                return PanelPage.customModelSummary(
+                    baseURL: appState.customBaseURL, model: appState.customModelID, hasKey: appState.hasCustomKey
+                )
             case .anthropic, .auto:
                 return appState.hasAnthropicKey ? "Claude Haiku 5.5" : "Add key or choose model"
             case .openAI:
                 return appState.hasOpenAIKey ? "GPT-6 Luna" : "Add OpenAI key"
             }
         case .voice:
+            switch appState.sttMode {
+            case .openAI where !appState.hasOpenAIKey: return "Add OpenAI key"
+            case .groq where !appState.hasGroqKey: return "Add Groq key"
+            case .parakeet where !appState.isParakeetInstalled: return "Download Parakeet"
+            case .earlybird where !appState.isEarlybirdAvailable: return "Apple · On device"
+            default: break
+            }
             return "\(appState.sttMode.shortLabel) · \(appState.sttMode.isCloud ? "Cloud" : "On device")"
         case .access:
             let missing = appState.permissions.missingCount(needsSpeech: needsSpeech)
@@ -330,13 +340,13 @@ public struct SettingsView: View {
                 if appState.sessionTurnCount > 0 {
                     let turns = max(1, appState.sessionTurnCount / 2)
                     Text("\(turns) \(turns == 1 ? "turn" : "turns")")
-                    Button {
-                        JarvisOrchestrator.shared.clearSession(showConfirmation: true)
-                    } label: {
-                        Label("New session", systemImage: "arrow.counterclockwise")
-                    }
-                } else {
+                } else if appState.drawings.isEmpty {
                     PopoverMemorySubtitleView(isSessionAwake: appState.isSessionAwake)
+                }
+                Button {
+                    JarvisOrchestrator.shared.clearSession(showConfirmation: true)
+                } label: {
+                    Label("New session", systemImage: "arrow.counterclockwise")
                 }
                 if !appState.drawings.isEmpty {
                     Button("Clear drawings") { appState.clearDrawings() }

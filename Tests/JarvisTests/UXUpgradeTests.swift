@@ -4,6 +4,15 @@ import XCTest
 @testable import JarvisCore
 
 final class UXUpgradeTests: XCTestCase {
+    func testCustomModelSummaryChecksEndpointAndKey() {
+        let summary = PanelPage.customModelSummary
+        XCTAssertEqual(summary("http://localhost:11434/v1", " local ", false), "local")
+        XCTAssertEqual(summary("https://example.org/v1", "remote", false), "Add custom key")
+        XCTAssertEqual(summary("https://example.org/v1", "remote", true), "remote")
+        XCTAssertEqual(summary("http://example.org/v1", "remote", true), "Set up endpoint")
+        XCTAssertEqual(summary("https://example.org/v1", " ", true), "Set up endpoint")
+    }
+
     func testPanelCountsOnlyPermissionsForSelectedEngine() {
         var permissions = PermissionStatus()
         XCTAssertEqual(permissions.missingCount(needsSpeech: false), 3)
