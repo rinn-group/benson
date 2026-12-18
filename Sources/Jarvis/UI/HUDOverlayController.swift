@@ -1111,29 +1111,29 @@ public struct HUDCanvasView: View {
     }
 
     public nonisolated static func drawingRectLocal(for item: HUDDrawing, in cgScreenFrame: CGRect) -> CGRect {
-        let sx = item.x - cgScreenFrame.minX
-        let sy = item.y - cgScreenFrame.minY
+        let sx = CGFloat(item.x) - cgScreenFrame.minX
+        let sy = CGFloat(item.y) - cgScreenFrame.minY
         let hasLabel = !(item.label?.isEmpty ?? true)
         var rect: CGRect
         let expandsUpwardForLabel: Bool
         switch item.kind {
         case .box, .highlight:
-            let w = min(max(item.kind == .box ? 28 : 36, item.width), cgScreenFrame.width - 24)
-            let h = min(max(item.kind == .box ? 22 : 20, item.height), cgScreenFrame.height - 48)
+            let w = min(max(item.kind == .box ? 28 : 36, CGFloat(item.width)), cgScreenFrame.width - 24)
+            let h = min(max(item.kind == .box ? 22 : 20, CGFloat(item.height)), cgScreenFrame.height - 48)
             let leftX = min(max(sx, 12), max(12, cgScreenFrame.width - w - 12))
             let topY = min(max(sy, 28), max(28, cgScreenFrame.height - h - 12))
             rect = CGRect(x: leftX, y: topY, width: w, height: h)
             expandsUpwardForLabel = (item.kind == .box)
         case .circle, .ripple:
-            let w = min(max(32, item.width), cgScreenFrame.width - 24)
-            let h = min(max(32, item.height), cgScreenFrame.height - 48)
+            let w = min(max(32, CGFloat(item.width)), cgScreenFrame.width - 24)
+            let h = min(max(32, CGFloat(item.height)), cgScreenFrame.height - 48)
             let cx = min(max(sx, w / 2 + 12), max(w / 2 + 12, cgScreenFrame.width - w / 2 - 12))
             let cy = min(max(sy, h / 2 + 28), max(h / 2 + 28, cgScreenFrame.height - h / 2 - 12))
             rect = CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
             expandsUpwardForLabel = true
         case .arrow, .line:
-            let ex = (item.endX ?? (item.x + 80)) - cgScreenFrame.minX
-            let ey = (item.endY ?? item.y) - cgScreenFrame.minY
+            let ex = CGFloat(item.endX ?? (item.x + 80)) - cgScreenFrame.minX
+            let ey = CGFloat(item.endY ?? item.y) - cgScreenFrame.minY
             rect = CGRect(x: min(sx, ex), y: min(sy, ey), width: max(12, abs(ex - sx)), height: max(12, abs(ey - sy)))
             expandsUpwardForLabel = (item.kind == .arrow)
         case .label:
