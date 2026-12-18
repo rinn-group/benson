@@ -305,6 +305,7 @@ private final class NotchBarViewModel: ObservableObject {
 }
 
 private struct NotchCommandBarView: View {
+    private let colors = PanelColors(dark: true)
     @ObservedObject var viewModel: NotchBarViewModel
     let onSubmit: (String) -> Void
     let onVoiceTap: () -> Void
@@ -324,16 +325,12 @@ private struct NotchCommandBarView: View {
 
             HStack(spacing: 10) {
                 Image(systemName: viewModel.isSteeringMode ? "arrow.triangle.turn.up.right.diamond.fill" : "waveform")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(
-                        viewModel.isSteeringMode
-                            ? Color(red: 0.36, green: 0.88, blue: 0.54)
-                            : Color(red: 0.35, green: 0.78, blue: 1.0)
-                    )
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(viewModel.isSteeringMode ? colors.ready : colors.accent)
 
-                TextField(viewModel.isSteeringMode ? "Steer Benson…" : "Ask Benson anything…", text: $viewModel.inputText)
+                TextField(viewModel.isSteeringMode ? "Steer Benson…" : "Ask Benson to do something…", text: $viewModel.inputText)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 15))
                     .foregroundStyle(Color.white)
                     .focused($isFieldFocused)
                     .onSubmit {
@@ -352,32 +349,22 @@ private struct NotchCommandBarView: View {
                     Image(systemName: "mic.fill")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.68))
-                        .frame(width: 26, height: 26)
-                        .background(Color.white.opacity(0.08), in: Circle())
+                        .frame(width: 29, height: 29)
+                        .background(colors.surface, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Switch to voice listening")
                 .help("Switch to voice listening")
 
-                Button {
+                RunCommandButton(text: viewModel.inputText) {
                     onSubmit(viewModel.inputText)
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.black)
-                        .frame(width: 26, height: 26)
-                        .background(
-                            viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? Color.white.opacity(0.32)
-                                : Color.white,
-                            in: Circle()
-                        )
                 }
-                .buttonStyle(.plain)
-                .disabled(viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 12)
         }
+        .environment(\.colorScheme, .dark)
+        .tint(colors.accent)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(
             UnevenRoundedRectangle(

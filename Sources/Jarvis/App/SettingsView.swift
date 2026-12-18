@@ -27,7 +27,6 @@ public struct SettingsView: View {
     @State private var keyStatusNote: String = ""
     @State private var mcpCopiedNote: Bool = false
     @State private var manualCommand: String = ""
-    @State private var showAdvanced: Bool = false
     @State private var ollamaDetectedModels: [String] = []
     @State private var ollamaStatusNote: String = ""
     @State private var isDetectingOllama: Bool = false
@@ -46,43 +45,51 @@ public struct SettingsView: View {
         self.onQuit = onQuit
     }
 
-    private var isSetupNeeded: Bool {
-        JarvisAppDelegate.needsSetup(
-            providerChoice: appState.providerChoice,
-            hasAnthropicKey: appState.hasAnthropicKey,
-            hasOpenAIKey: appState.hasOpenAIKey,
-            hasCustomKey: appState.hasCustomKey,
-            customBaseURL: appState.customBaseURL,
-            customModelID: appState.customModelID,
-            hasAccessibility: appState.permissions.accessibility,
-            hasScreenRecording: appState.permissions.screenRecording
-        )
-    }
+    static let panelSize = NSSize(width: 480, height: 512)
+    @State private var page: PanelPage?
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var colors: PanelColors { PanelColors(dark: colorScheme == .dark) }
 
     public var body: some View {
-        let setupNeeded = isSetupNeeded
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                headerRow
-                sessionBar
-                apiCard
-                if setupNeeded {
-                    permissionsAndTestCard(prominentDemo: true)
-                    voiceAndPrivacyCard
-                } else {
-                    voiceAndPrivacyCard
-                    permissionsAndTestCard(prominentDemo: false)
+        VStack(spacing: 0) {
+            header
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch page {
+                    case .none:
+                        commandBox
+                        destinations
+                    case .model:
+                        apiCard
+                        modelOptions
+                    case .voice:
+                        voiceCard
+                        audioOptions
+                    case .access:
+                        permissions
+                        privacyCard
+                        captureOptions
+                    case .controls:
+                        controlOptions
+                    case .activity:
+                        activity
+                    }
                 }
-                advancedDisclosure
+                .padding(16)
+                .background(Color.clear.contentShape(Rectangle()).onTapGesture { dismissFocus() })
             }
-            .padding(16)
-            .background(
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture { dismissFocus() }
-            )
+            .id(page)
+            Divider()
+            footer
         }
-        .frame(width: 444, height: 600)
+        .frame(width: Self.panelSize.width, height: Self.panelSize.height)
+        .background(colors.canvas)
+        .tint(colors.accent)
+        .onReceive(NotificationCenter.default.publisher(for: .bensonShowModelSettings)) { _ in
+            navigate(to: .model)
+        }
         .onAppear {
             appState.refreshKeychainStatus()
             appState.isEarlybirdAvailable = EarlybirdLocalSTT.isAvailableOnDisk()
@@ -104,6 +111,7 @@ public struct SettingsView: View {
             refreshPermissions()
         }
         .onReceive(NotificationCenter.default.publisher(for: .bensonSettingsPopoverClosed)) { _ in
+            page = nil
             openAIInput = ""
             anthropicInput = ""
             customKeyInput = ""
@@ -119,7 +127,7 @@ public struct SettingsView: View {
 
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if !appState.permissions.microphone || !appState.permissions.accessibility || !appState.permissions.screenRecording {
+                if appState.permissions.missingCount(needsSpeech: needsSpeech) > 0 {
                     refreshPermissions()
                 }
             }
@@ -131,68 +139,236 @@ public struct SettingsView: View {
         NSApp.keyWindow?.makeFirstResponder(nil)
     }
 
-    // MARK: - Header
+    private func navigate(to destination: PanelPage?) {
+        dismissFocus()
+        page = destination
+    }
 
-    private var headerRow: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 9, height: 9)
-                .help(statusTooltip)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text("Benson")
-                        .font(.system(size: 17, weight: .semibold, design: .rounded))
-                    if hasMonthlyUsageStats {
-                        Text("\(appState.monthlyUsageStats.formattedCost) / 30d · \(appState.monthlyUsageStats.cacheHitPercent)% cached")
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.07), in: Capsule())
-                            .help("Last 30 days: \(appState.monthlyUsageStats.formattedCost) · This session: \(appState.usageStats.formattedCost) · \(appState.monthlyUsageStats.cacheHitPercent)% prompt-cached")
-                    }
-                }
-                PopoverMemorySubtitleView(isSessionAwake: appState.isSessionAwake)
-            }
-            Spacer()
-
-            if let onOpenNotchBar {
-                Button(action: onOpenNotchBar) {
-                    Image(systemName: "rectangle.topthird.inset.filled")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
+    private var header: some View {
+        HStack(spacing: 11) {
+            if page != nil {
+                Button { navigate(to: nil) } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 30, height: 32)
+                        .background(colors.surface, in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
-                .help("Open Notch Command Bar (Option + Space)")
+                .accessibilityLabel("Back to Benson")
+                .keyboardShortcut("[", modifiers: .command)
+            } else {
+                Image(systemName: "waveform")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(colors.action.gradient, in: RoundedRectangle(cornerRadius: 11))
+                    .accessibilityHidden(true)
             }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(page?.rawValue ?? "Benson")
+                    .font(.system(size: 17, weight: .semibold))
+                HStack(spacing: 5) {
+                    Circle().fill(statusColor).frame(width: 7, height: 7)
+                    Text(statusText).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 6)
+            if appState.phase == .acting || appState.phase == .thinking {
+                Button("Stop", role: .destructive) {
+                    JarvisOrchestrator.shared.emergencyStop()
+                }
+                .help("Stop Benson (\(appState.abortHotkey.displayName))")
+            } else {
+                Toggle("Wake word", isOn: $appState.isWakeListeningEnabled)
+                    .toggleStyle(.switch)
+                    .fixedSize()
+                    .font(.system(size: 12, weight: .medium))
+                    .controlSize(.small)
+            }
+        }
+        .onChange(of: appState.isWakeListeningEnabled) { _, enabled in
+            if enabled {
+                WakeAndSTTManager.shared.startListening()
+            } else {
+                WakeAndSTTManager.shared.stopListening()
+            }
+        }
+        .padding(.horizontal, 18)
+        .frame(height: 70)
+    }
 
-            Toggle("", isOn: $appState.isWakeListeningEnabled)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .help("Toggle wake word listening")
-                .onChange(of: appState.isWakeListeningEnabled) { _, enabled in
-                    if enabled {
-                        WakeAndSTTManager.shared.startListening()
+    private var needsSpeech: Bool {
+        !appState.isEarlybirdAvailable || !appState.sttMode.usesEarlybirdTriggerWhenAvailable
+    }
+
+    private var statusText: String {
+        if appState.phase != .sleeping { return appState.phase.rawValue.capitalized }
+        if !appState.isWakeListeningEnabled { return "Wake word off" }
+        if !appState.permissions.microphone { return "Allow microphone access" }
+        if needsSpeech && !appState.permissions.speechRecognition { return "Allow speech recognition" }
+        return "Say “\(appState.wakeWord)”"
+    }
+
+    private var statusColor: Color {
+        switch appState.phase {
+        case .sleeping:
+            if !appState.isWakeListeningEnabled { return .secondary }
+            if !appState.permissions.microphone || (needsSpeech && !appState.permissions.speechRecognition) {
+                return .orange
+            }
+            return colors.ready
+        case .listening, .acting, .thinking: return colors.accent
+        case .confirming: return .orange
+        case .error: return .red
+        }
+    }
+
+    private var commandBox: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "text.cursor").foregroundStyle(colors.accent)
+                TextField("Ask Benson to do something…", text: $manualCommand)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15))
+                    .focused($focusedField, equals: .manualCommand)
+                    .onSubmit(runManual)
+                RunCommandButton(text: manualCommand, action: runManual)
+            }
+            .frame(height: 55)
+            Divider()
+            HStack(spacing: 6) {
+                if let onOpenNotchBar {
+                    Button(action: onOpenNotchBar) {
+                        Label("Command bar", systemImage: "rectangle.topthird.inset.filled")
+                    }
+                    Text(appState.notchBarHotkey.displayName)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    PopoverMetricsState.shared.onRequestCloseSettingsPopover?()
+                    appState.playOfflineDemoTour()
+                } label: {
+                    Label("Try demo", systemImage: "play.circle")
+                        .foregroundStyle(colors.accent)
+                }
+                .disabled(appState.phase != .sleeping || appState.pendingConfirmation != nil)
+                .help("Preview Benson offline without an API key or permissions")
+            }
+            .font(.system(size: 12, weight: .medium))
+            .buttonStyle(.plain)
+            .frame(height: 38)
+        }
+        .padding(.horizontal, 13)
+        .panelSurface(colors, focused: focusedField == .manualCommand)
+    }
+
+    private var destinations: some View {
+        VStack(spacing: 0) {
+            ForEach(PanelPage.allCases, id: \.self) { destination in
+                if destination != .model { Divider().padding(.leading, 45) }
+                Button { navigate(to: destination) } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: destination.icon)
+                            .foregroundStyle(colors.accent)
+                            .frame(width: 21)
+                        Text(destination.rawValue).fontWeight(.medium).fixedSize()
+                        Spacer(minLength: 8)
+                        Text(summary(for: destination))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 49)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PanelRowStyle(highlight: colors.highlight))
+            }
+        }
+        .panelSurface(colors)
+    }
+
+    private func summary(for destination: PanelPage) -> String {
+        switch destination {
+        case .model:
+            switch appState.providerChoice {
+            case .custom:
+                return PanelPage.customModelSummary(
+                    baseURL: appState.customBaseURL, model: appState.customModelID, hasKey: appState.hasCustomKey
+                )
+            case .anthropic, .auto:
+                return appState.hasAnthropicKey ? "Claude Haiku 5.5" : "Add key or choose model"
+            case .openAI:
+                return appState.hasOpenAIKey ? "GPT-6 Luna" : "Add OpenAI key"
+            }
+        case .voice:
+            switch appState.sttMode {
+            case .openAI where !appState.hasOpenAIKey: return "Add OpenAI key"
+            case .groq where !appState.hasGroqKey: return "Add Groq key"
+            case .parakeet where !appState.isParakeetInstalled: return "Download Parakeet"
+            case .earlybird where !appState.isEarlybirdAvailable: return "Apple · On device"
+            default: break
+            }
+            return "\(appState.sttMode.shortLabel) · \(appState.sttMode.isCloud ? "Cloud" : "On device")"
+        case .access:
+            let missing = appState.permissions.missingCount(needsSpeech: needsSpeech)
+            if missing > 0 { return "\(missing) to review" }
+            return appState.enablePrivacyShield ? "Shield on" : "Shield off"
+        case .controls:
+            return "Stop with \(appState.abortHotkey.displayName)"
+        case .activity:
+            return hasMonthlyUsageStats ? "\(appState.monthlyUsageStats.formattedCost) · 30 days" : "Session log"
+        }
+    }
+
+    private var footer: some View {
+        VStack(spacing: 6) {
+            if let watcher = appState.activeWatcherSummary, !watcher.isEmpty {
+                HStack {
+                    Label(watcher, systemImage: "eye").lineLimit(1)
+                    Spacer()
+                    Button("Cancel watcher") { LocalWatcherManager.shared.cancelAll() }
+                }
+            }
+            HStack(spacing: 12) {
+                if appState.sessionTurnCount > 0 {
+                    let turns = max(1, appState.sessionTurnCount / 2)
+                    Text("\(turns) \(turns == 1 ? "turn" : "turns")")
+                } else if appState.drawings.isEmpty {
+                    PopoverMemorySubtitleView(isSessionAwake: appState.isSessionAwake)
+                }
+                Button {
+                    JarvisOrchestrator.shared.clearSession(showConfirmation: true)
+                } label: {
+                    Label("New session", systemImage: "arrow.counterclockwise")
+                }
+                if !appState.drawings.isEmpty {
+                    Button("Clear drawings") { appState.clearDrawings() }
+                }
+                Spacer()
+                Button("Quit Benson") {
+                    if let onQuit {
+                        onQuit()
                     } else {
                         WakeAndSTTManager.shared.stopListening()
+                        appState.flushLogsNow()
+                        NSApplication.shared.terminate(nil)
                     }
                 }
-
-            Button("Quit") {
-                if let onQuit {
-                    onQuit()
-                } else {
-                    WakeAndSTTManager.shared.stopListening()
-                    AppState.shared.flushLogsNow()
-                    NSApplication.shared.terminate(nil)
-                }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Quit Benson completely")
         }
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(.secondary)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
+        .background(colors.surface)
     }
 
     private var hasMonthlyUsageStats: Bool {
@@ -201,148 +377,25 @@ public struct SettingsView: View {
             || appState.monthlyUsageStats.totalEstimatedUSD > 0
     }
 
-    private var statusColor: Color {
-        if !appState.isWakeListeningEnabled { return .gray }
-        if !appState.permissions.microphone { return .orange }
-        switch appState.phase {
-        case .sleeping: return .green
-        case .listening: return .blue
-        case .thinking: return .purple
-        case .acting: return .blue
-        case .confirming: return .orange
-        case .error: return .red
-        }
-    }
-
-    private var statusTooltip: String {
-        if !appState.isWakeListeningEnabled { return "Wake word listening is off" }
-        if !appState.permissions.microphone { return "Microphone permission required" }
-        return ""
-    }
-
-    // MARK: - Session Quick Bar
-
-    private var sessionBar: some View {
-        let turns = max(1, appState.sessionTurnCount / 2)
-        let hasHistory = appState.sessionTurnCount > 0
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: hasHistory ? "bubble.left.and.bubble.right.fill" : "sparkles")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(hasHistory ? Color.accentColor : Color.secondary)
-
-                Text(hasHistory
-                     ? "Session active · \(turns) \(turns == 1 ? "turn" : "turns")"
-                     : "Fresh session ready")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(hasHistory ? Color.primary : Color.secondary)
-                    .lineLimit(1)
-
-                Spacer()
-
-                if !appState.drawings.isEmpty {
-                    Button {
-                        appState.clearDrawings()
-                    } label: {
-                        Label("Clear Drawings", systemImage: "eraser")
-                            .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Clear on-screen drawings")
-                }
-
-                if hasHistory {
-                    Button {
-                        JarvisOrchestrator.shared.clearSession(showConfirmation: true)
-                    } label: {
-                        Label("New Session", systemImage: "arrow.counterclockwise")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .help("Clear conversation context and start fresh (or say \"new session\")")
-                } else {
-                    Button {
-                        JarvisOrchestrator.shared.clearSession(showConfirmation: true)
-                    } label: {
-                        Label("New Session", systemImage: "arrow.counterclockwise")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Clear conversation context and start fresh (or say \"new session\")")
-                }
-            }
-
-            if let watcher = appState.activeWatcherSummary, !watcher.isEmpty {
-                Divider()
-                HStack(spacing: 6) {
-                    Image(systemName: "eye.circle.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                    Text(watcher)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 4)
-                    Button {
-                        LocalWatcherManager.shared.cancelAll()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 16, height: 16)
-                            .background(Color.primary.opacity(0.08), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Cancel active screen watcher")
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.7)
-        )
-    }
-
     // MARK: - API Keys (BYOK)
 
     private var apiCard: some View {
-        card("Model & API Key (Keychain)") {
-            if appState.providerChoice == .custom {
-                HStack(spacing: 8) {
-                    Image(systemName: "server.rack")
-                        .foregroundStyle(.blue)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Custom / Local Endpoint")
-                            .font(.subheadline.weight(.medium))
-                        Text(appState.customModelID.isEmpty ? appState.customBaseURL : appState.customModelID)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button("Use Cloud") {
-                        appState.providerChoice = .anthropic
-                    }
-                    .controlSize(.mini)
-                }
-            } else {
-                Picker("Provider", selection: $appState.providerChoice) {
-                    Text("Anthropic (Recommended)").tag(LLMProviderChoice.anthropic)
-                    Text("OpenAI").tag(LLMProviderChoice.openAI)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .onChange(of: appState.providerChoice) { _, _ in
-                    dismissFocus()
-                }
+        card("Provider") {
+            Picker("Provider", selection: $appState.providerChoice) {
+                Text("Anthropic").tag(LLMProviderChoice.anthropic)
+                Text("OpenAI").tag(LLMProviderChoice.openAI)
+                Text("Custom / Local").tag(LLMProviderChoice.custom)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .onChange(of: appState.providerChoice) { _, _ in
+                keyStatusNote = ""
+                dismissFocus()
+            }
 
+            if appState.providerChoice == .custom {
+                customEndpoint
+            } else {
                 if appState.providerChoice == .openAI {
                     HStack(spacing: 6) {
                         Text("Model")
@@ -480,10 +533,99 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - Listening & Privacy
+    private var customEndpoint: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                presetChip("Ollama", url: "http://localhost:11434/v1", model: "qwen2.5vl:7b")
+                presetChip("LM Studio", url: "http://localhost:1234/v1", model: "local-model")
+                presetChip("MLX", url: "http://localhost:8080/v1", model: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit")
+                presetChip("OpenRouter", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-haiku-5-5")
+                Spacer()
+                Button {
+                    detectOllamaModels()
+                } label: {
+                    if isDetectingOllama {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text("Detect Ollama")
+                            .font(.caption2.weight(.medium))
+                    }
+                }
+                .controlSize(.mini)
+                .disabled(isDetectingOllama)
+            }
+            HStack(spacing: 5) {
+                presetChip(
+                    "Vercel DeepSeek 1k/s",
+                    url: "https://ai-gateway.vercel.sh/v1",
+                    model: "deepseek/deepseek-v4.1-flash-1017-ultrafast"
+                )
+                .help("Vercel AI Gateway · deepseek-v4.1-flash-1017-ultrafast (~1,000 tok/s, requires Vercel AI Gateway API key)")
+                Spacer()
+            }
+            if !ollamaDetectedModels.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(ollamaDetectedModels, id: \.self) { model in
+                            Button(model) {
+                                appState.customBaseURL = "http://localhost:11434/v1"
+                                appState.customModelID = model
+                                ollamaStatusNote = "Selected Ollama model: \(model)"
+                            }
+                            .font(.caption2.weight(.medium))
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+            } else if !ollamaStatusNote.isEmpty {
+                Text(ollamaStatusNote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Text("Base URL")
+                    .frame(width: 84, alignment: .leading)
+                TextField("http://localhost:11434/v1", text: $appState.customBaseURL)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .customBaseURL)
+            }
+            HStack(spacing: 8) {
+                Text("Model ID")
+                    .frame(width: 84, alignment: .leading)
+                TextField("qwen2.5vl:7b", text: $appState.customModelID)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .customModelID)
+            }
+            keyRow(
+                label: "API Key",
+                placeholder: "Required for cloud; optional for localhost",
+                field: .customKey,
+                isSaved: appState.hasCustomKey,
+                input: $customKeyInput,
+                onSave: {
+                    let status = KeychainStore.saveWithStatus(customKeyInput, for: .custom)
+                    if status == errSecSuccess {
+                        customKeyInput = ""
+                        appState.refreshKeychainStatus()
+                        keyStatusNote = "Custom key saved."
+                        dismissFocus()
+                    } else {
+                        keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
+                    }
+                },
+                onClear: {
+                    KeychainStore.delete(.custom)
+                    appState.refreshKeychainStatus()
+                    keyStatusNote = "Custom key removed."
+                    dismissFocus()
+                }
+            )
+        }
+    }
 
-    private var voiceAndPrivacyCard: some View {
-        card("Listening & Privacy") {
+    private var voiceCard: some View {
+        card("Listening & replies") {
             HStack {
                 Text("Wake Word")
                     .font(.subheadline)
@@ -569,7 +711,7 @@ public struct SettingsView: View {
                     }
                 } else if appState.sttMode == .openAI {
                     if !appState.hasOpenAIKey {
-                        Text("Add an OpenAI API key above (reuses the same key for gpt-4o-mini-transcribe).")
+                        Text("Add an OpenAI key in Model & API key to use gpt-4o-mini-transcribe.")
                             .font(.caption2)
                             .foregroundStyle(.orange)
                     } else {
@@ -656,19 +798,11 @@ public struct SettingsView: View {
                     }
                 }
             }
+        }
+    }
 
-            Toggle(isOn: $appState.backgroundModeEnabled) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Background Mode")
-                        .font(.subheadline)
-                    Text("Prefer background AX/scripts & restore your mouse cursor after clicks")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Divider()
-
+    private var privacyCard: some View {
+        card("Screen privacy") {
             Toggle(isOn: $appState.enablePrivacyShield) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Local Privacy Shield")
@@ -716,218 +850,109 @@ public struct SettingsView: View {
                     }
                 }
             }
+            Toggle(isOn: $appState.stealthOnScreenShare) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Stealth on Screen Share")
+                    Text("Hide Benson orb, status pill & HUD drawings during Zoom/Meet/Discord shares")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
-    // MARK: - Permissions & Quick Test
-
-    private func permissionsAndTestCard(prominentDemo: Bool) -> some View {
-        card("Permissions & Quick Command") {
-            HStack(spacing: 6) {
-                permButton("Mic", ok: appState.permissions.microphone) {
-                    let status = AVCaptureDevice.authorizationStatus(for: .audio)
+    private var permissions: some View {
+        card("macOS access") {
+            permButton("Microphone", ok: appState.permissions.microphone) {
+                let status = AVCaptureDevice.authorizationStatus(for: .audio)
+                if status == .denied || status == .restricted {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    refreshPermissions()
+                } else {
+                    Task { _ = await WakeAndSTTManager.shared.requestPermissions() }
+                }
+            }
+            if needsSpeech {
+                permButton("Speech recognition", ok: appState.permissions.speechRecognition) {
+                    let status = SFSpeechRecognizer.authorizationStatus()
                     if status == .denied || status == .restricted {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition") {
                             NSWorkspace.shared.open(url)
                         }
                         refreshPermissions()
                     } else {
-                        Task { _ = await WakeAndSTTManager.shared.requestPermissions() }
+                        Task { _ = await WakeAndSTTManager.shared.requestSpeechPermission() }
                     }
-                }
-                if !appState.isEarlybirdAvailable || !appState.sttMode.usesEarlybirdTriggerWhenAvailable {
-                    permButton("Speech", ok: appState.permissions.speechRecognition) {
-                        let status = SFSpeechRecognizer.authorizationStatus()
-                        if status == .denied || status == .restricted {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition") {
-                                NSWorkspace.shared.open(url)
-                            }
-                            refreshPermissions()
-                        } else {
-                            Task { _ = await WakeAndSTTManager.shared.requestSpeechPermission() }
-                        }
-                    }
-                }
-                permButton("Accessibility", ok: appState.permissions.accessibility) {
-                    _ = AccessibilityEngine.shared.isTrusted(prompt: true)
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                        NSWorkspace.shared.open(url)
-                    }
-                    refreshPermissions()
-                }
-                permButton("Screen", ok: appState.permissions.screenRecording) {
-                    _ = ScreenVisionEngine.shared.requestScreenRecordingPermission()
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                        NSWorkspace.shared.open(url)
-                    }
-                    refreshPermissions()
                 }
             }
-
-            HStack(spacing: 8) {
-                TextField("Command (or press Option+Space anywhere)", text: $manualCommand)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($focusedField, equals: .manualCommand)
-                    .onSubmit(runManual)
-                Button("Run", action: runManual)
-                    .controlSize(.small)
-                if appState.phase == .acting || appState.phase == .thinking {
-                    Button("Stop", role: .destructive) {
-                        JarvisOrchestrator.shared.emergencyStop()
-                    }
-                    .controlSize(.small)
+            permButton("Accessibility", ok: appState.permissions.accessibility) {
+                _ = AccessibilityEngine.shared.isTrusted(prompt: true)
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
                 }
+                refreshPermissions()
             }
-
-            HStack(spacing: 8) {
-                Text("\(appState.notchBarHotkey.displayName): Notch bar · \(appState.abortHotkey.displayName): halt")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
-                tryDemoButton(prominent: prominentDemo)
+            permButton("Screen recording", ok: appState.permissions.screenRecording) {
+                _ = ScreenVisionEngine.shared.requestScreenRecordingPermission()
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                    NSWorkspace.shared.open(url)
+                }
+                refreshPermissions()
             }
         }
     }
 
-    @ViewBuilder
-    private func tryDemoButton(prominent: Bool) -> some View {
-        let disabled = appState.phase != .sleeping || appState.pendingConfirmation != nil
-        if prominent {
-            Button {
-                PopoverMetricsState.shared.onRequestCloseSettingsPopover?()
-                appState.playOfflineDemoTour()
-            } label: {
-                Label("Try Demo", systemImage: "play.circle")
-                    .font(.caption2.weight(.medium))
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
-            .disabled(disabled)
-            .help("Preview Benson's orb, hand-drawn overlay, and reply card offline (no API key or permissions needed)")
-        } else {
-            Button {
-                PopoverMetricsState.shared.onRequestCloseSettingsPopover?()
-                appState.playOfflineDemoTour()
-            } label: {
-                Label("Try Demo", systemImage: "play.circle")
-                    .font(.caption2.weight(.medium))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-            .disabled(disabled)
-            .help("Preview Benson's orb, hand-drawn overlay, and reply card offline (no API key or permissions needed)")
-        }
-    }
-
-    // MARK: - Collapsible Advanced
-
-    private var advancedDisclosure: some View {
-        DisclosureGroup("Advanced & Activity Log", isExpanded: $showAdvanced) {
-            VStack(alignment: .leading, spacing: 10) {
-                // Optional Local / Custom Model Endpoint (Vercel AI Gateway / Ollama / LM Studio / MLX / OpenRouter)
-                Toggle("Use Local / Custom Endpoint (Vercel, Ollama, OpenRouter)", isOn: Binding(
-                    get: { appState.providerChoice == .custom },
-                    set: { appState.providerChoice = $0 ? .custom : .anthropic }
-                ))
-                if appState.providerChoice == .custom {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 5) {
-                            presetChip("Ollama", url: "http://localhost:11434/v1", model: "qwen2.5vl:7b")
-                            presetChip("LM Studio", url: "http://localhost:1234/v1", model: "local-model")
-                            presetChip("MLX", url: "http://localhost:8080/v1", model: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit")
-                            presetChip("OpenRouter", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-haiku-5-5")
-                            Spacer()
-                            Button {
-                                detectOllamaModels()
-                            } label: {
-                                if isDetectingOllama {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Text("Detect Ollama")
-                                        .font(.caption2.weight(.medium))
-                                }
-                            }
-                            .controlSize(.mini)
-                            .disabled(isDetectingOllama)
-                        }
-                        HStack(spacing: 5) {
-                            presetChip(
-                                "Vercel DeepSeek 1k/s",
-                                url: "https://ai-gateway.vercel.sh/v1",
-                                model: "deepseek/deepseek-v4.1-flash-1017-ultrafast"
-                            )
-                            .help("Vercel AI Gateway · deepseek-v4.1-flash-1017-ultrafast (~1,000 tok/s, requires Vercel AI Gateway API key)")
-                            Spacer()
-                        }
-                        if !ollamaDetectedModels.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 5) {
-                                    ForEach(ollamaDetectedModels, id: \.self) { model in
-                                        Button(model) {
-                                            appState.customBaseURL = "http://localhost:11434/v1"
-                                            appState.customModelID = model
-                                            ollamaStatusNote = "Selected Ollama model: \(model)"
-                                        }
-                                        .font(.caption2.weight(.medium))
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
-                                    }
-                                }
-                            }
-                        } else if !ollamaStatusNote.isEmpty {
-                            Text(ollamaStatusNote)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        HStack(spacing: 8) {
-                            Text("Base URL")
-                                .frame(width: 84, alignment: .leading)
-                            TextField("http://localhost:11434/v1", text: $appState.customBaseURL)
-                                .textFieldStyle(.roundedBorder)
-                                .focused($focusedField, equals: .customBaseURL)
-                        }
-                        HStack(spacing: 8) {
-                            Text("Model ID")
-                                .frame(width: 84, alignment: .leading)
-                            TextField("qwen2.5vl:7b", text: $appState.customModelID)
-                                .textFieldStyle(.roundedBorder)
-                                .focused($focusedField, equals: .customModelID)
-                        }
-                        keyRow(
-                            label: "API Key",
-                            placeholder: "Required for cloud; optional for localhost",
-                            field: .customKey,
-                            isSaved: appState.hasCustomKey,
-                            input: $customKeyInput,
-                            onSave: {
-                                let status = KeychainStore.saveWithStatus(customKeyInput, for: .custom)
-                                if status == errSecSuccess {
-                                    customKeyInput = ""
-                                    appState.refreshKeychainStatus()
-                                    keyStatusNote = "Custom key saved."
-                                    dismissFocus()
-                                } else {
-                                    keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
-                                }
-                            },
-                            onClear: {
-                                KeychainStore.delete(.custom)
-                                appState.refreshKeychainStatus()
-                                keyStatusNote = "Custom key removed."
-                                dismissFocus()
-                            }
-                        )
+    private var modelOptions: some View {
+        Group {
+            card("Reasoning & speed") {
+                Toggle(isOn: $appState.autoEffortBump) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Auto-Boost Effort When Stuck")
+                        Text("Temporarily bumps reasoning to Medium if a step stalls")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: $appState.useDeepEscalation) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Deep Model Escalation")
+                        Text("Escalate hard/stuck turns to Sonnet 5.5 / Sol (otherwise stays fast-only).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
-                Divider()
+                Toggle(isOn: $appState.useOpenAIFastMode) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("OpenAI Fast Mode")
+                        Text("Uses service_tier: fast on OpenAI (~2x token cost).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
 
-                // Optional Speed & Accuracy Helpers
+                Toggle(isOn: $appState.useOpenAIWebSocket) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("OpenAI WebSocket Mode (Beta)")
+                        Text("Persistent connection with store: false (auto-falls back to REST).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle(isOn: $appState.useSpeculativeTriageOverlap) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Speculative Open-Mic Overlap")
+                        Text("Starts buffered LLM stream alongside open-mic triage (~120-170 ms faster).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            card("Optional providers") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Optional Speed & Accuracy Helpers")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
 
                     VStack(alignment: .leading, spacing: 4) {
                         keyRow(
@@ -995,19 +1020,13 @@ public struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+            }
+        }
+    }
 
-                Toggle(isOn: $appState.autoEffortBump) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Auto-Boost Effort When Stuck")
-                        Text("Temporarily bumps reasoning to Medium if a step stalls")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Divider()
-
-                // Audio, VAD & Push-to-Talk
+    private var audioOptions: some View {
+        Group {
+            card("Audio processing") {
                 Toggle("Subtle Sound Chimes", isOn: $appState.enableChimes)
 
                 if appState.voiceReplyChoice != .off {
@@ -1065,43 +1084,108 @@ public struct SettingsView: View {
 
                 speakerVerifierRow
                 speechEnhancerRow
+            }
+            card("System audio") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(isOn: $appState.enableSystemAudioEar) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Remember Recent Mac Audio")
+                            Text("Optional · private RAM-only buffer (cleared on sleep; only transcribed when asked)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if appState.enableSystemAudioEar {
+                        HStack(spacing: 8) {
+                            Text("Buffer")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 52, alignment: .leading)
+                            Picker("Buffer Duration", selection: $appState.systemAudioBufferSeconds) {
+                                Text("30s").tag(30)
+                                Text("60s").tag(60)
+                                Text("90s").tag(90)
+                                Text("120s").tag(120)
+                                Text("180s").tag(180)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-                Toggle(isOn: $appState.useDeepEscalation) {
+    private var captureOptions: some View {
+        Group {
+            card("Screen context") {
+                Toggle(isOn: $appState.preferActiveWindowCrop) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Deep Model Escalation")
-                        Text("Escalate hard/stuck turns to Sonnet 5.5 / Sol (otherwise stays fast-only).")
+                        Text("Crop Screenshots to Active Window")
+                        Text("Faster & ~40% cheaper vision tokens (off = full display context)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                Toggle(isOn: $appState.useOpenAIFastMode) {
+                Stepper(
+                    "Keep last \(appState.screenshotHistoryTurns) screenshot\(appState.screenshotHistoryTurns == 1 ? "" : "s") in context",
+                    value: $appState.screenshotHistoryTurns,
+                    in: 1...10
+                )
+            }
+            card("Memory") {
+                HStack {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("OpenAI Fast Mode")
-                        Text("Uses service_tier: fast on OpenAI (~2x token cost).")
+                        Text("Personal Memory (memory.md)")
+                            .font(.subheadline)
+                        Text(memoryClearedNote ? "Memory cleared." : "Say \"Benson, remember that…\" · 0 tokens when empty")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
-                }
-
-                Toggle(isOn: $appState.useOpenAIWebSocket) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("OpenAI WebSocket Mode (Beta)")
-                        Text("Persistent connection with store: false (auto-falls back to REST).")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Open") {
+                        JarvisMemoryStore.shared.openInDefaultEditor()
                     }
-                }
-
-                Toggle(isOn: $appState.useSpeculativeTriageOverlap) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Speculative Open-Mic Overlap")
-                        Text("Starts buffered LLM stream alongside open-mic triage (~120-170 ms faster).")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    .controlSize(.small)
+                    Button("Clear", role: .destructive) {
+                        JarvisMemoryStore.shared.clear()
+                        memoryClearedNote = true
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                            memoryClearedNote = false
+                        }
                     }
+                    .controlSize(.small)
                 }
+            }
+        }
+    }
 
+    private var controlOptions: some View {
+        Group {
+            card("Keyboard shortcuts") {
+                HStack(spacing: 8) {
+                    Text("Notch Bar")
+                        .frame(width: 84, alignment: .leading)
+                    Picker("Notch Bar Hotkey", selection: $appState.notchBarHotkey) {
+                        ForEach(NotchBarHotkey.allCases) { hk in
+                            Text(hk.displayName).tag(hk)
+                        }
+                    }
+                    .labelsHidden()
+                }
+                HStack(spacing: 8) {
+                    Text("Abort Key")
+                        .frame(width: 84, alignment: .leading)
+                    Picker("Abort Hotkey", selection: $appState.abortHotkey) {
+                        ForEach(AbortHotkey.allCases) { hk in
+                            Text(hk.displayName).tag(hk)
+                        }
+                    }
+                    .labelsHidden()
+                }
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
                         Text("Push-to-Talk")
@@ -1129,23 +1213,66 @@ public struct SettingsView: View {
                         }
                     }
                 }
-
-                Divider()
-
-                Toggle(isOn: $appState.preferActiveWindowCrop) {
+            }
+            card("Voice shortcuts") {
+                HStack {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Crop Screenshots to Active Window")
-                        Text("Faster & ~40% cheaper vision tokens (off = full display context)")
+                        Text("Voice Shortcuts (shortcuts.md)")
+                            .font(.subheadline)
+                        Text(shortcutsClearedNote ? "Shortcuts cleared." : "Say \"when I say <phrase>, <action>\" · 0 I/O when empty")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Open") {
+                        JarvisShortcutStore.shared.openInDefaultEditor()
+                    }
+                    .controlSize(.small)
+                    Button("Clear", role: .destructive) {
+                        JarvisShortcutStore.shared.clear()
+                        shortcutsClearedNote = true
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                            shortcutsClearedNote = false
+                        }
+                    }
+                    .controlSize(.small)
+                }
+            }
+            card("App behavior") {
+                Toggle(isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { enabled in
+                        do {
+                            if enabled {
+                                try SMAppService.mainApp.register()
+                            } else {
+                                try SMAppService.mainApp.unregister()
+                            }
+                            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+                            launchAtLoginNote = ""
+                        } catch {
+                            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+                            launchAtLoginNote = "Requires running Benson.app (approve in System Settings -> Login Items)"
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Launch at Login")
+                        Text(launchAtLoginNote.isEmpty ? "Start Benson automatically when you sign in to macOS" : launchAtLoginNote)
+                            .font(.caption2)
+                            .foregroundStyle(launchAtLoginNote.isEmpty ? Color.secondary : Color.orange)
+                    }
+                }
+                Toggle(isOn: $appState.backgroundModeEnabled) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Background Mode")
+                            .font(.subheadline)
+                        Text("Prefer background AX/scripts & restore your mouse cursor after clicks")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                 }
-
-                Stepper(
-                    "Keep last \(appState.screenshotHistoryTurns) screenshot\(appState.screenshotHistoryTurns == 1 ? "" : "s") in context",
-                    value: $appState.screenshotHistoryTurns,
-                    in: 1...10
-                )
                 Toggle(isOn: $appState.enableShellAndAppleScript) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Instant App & Tab Shortcuts")
@@ -1179,145 +1306,8 @@ public struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-
-                Toggle(isOn: Binding(
-                    get: { launchAtLogin },
-                    set: { enabled in
-                        do {
-                            if enabled {
-                                try SMAppService.mainApp.register()
-                            } else {
-                                try SMAppService.mainApp.unregister()
-                            }
-                            launchAtLogin = (SMAppService.mainApp.status == .enabled)
-                            launchAtLoginNote = ""
-                        } catch {
-                            launchAtLogin = (SMAppService.mainApp.status == .enabled)
-                            launchAtLoginNote = "Requires running Benson.app (approve in System Settings -> Login Items)"
-                        }
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Launch at Login")
-                        Text(launchAtLoginNote.isEmpty ? "Start Benson automatically when you sign in to macOS" : launchAtLoginNote)
-                            .font(.caption2)
-                            .foregroundStyle(launchAtLoginNote.isEmpty ? Color.secondary : Color.orange)
-                    }
-                }
-
-                // C17a: Stealth on Screen Share
-                Toggle(isOn: $appState.stealthOnScreenShare) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Stealth on Screen Share")
-                        Text("Hide Benson orb, status pill & HUD drawings during Zoom/Meet/Discord shares")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                // C17b: Configurable Hotkeys
-                HStack(spacing: 8) {
-                    Text("Notch Bar")
-                        .frame(width: 84, alignment: .leading)
-                    Picker("Notch Bar Hotkey", selection: $appState.notchBarHotkey) {
-                        ForEach(NotchBarHotkey.allCases) { hk in
-                            Text(hk.displayName).tag(hk)
-                        }
-                    }
-                    .labelsHidden()
-                }
-                HStack(spacing: 8) {
-                    Text("Abort Key")
-                        .frame(width: 84, alignment: .leading)
-                    Picker("Abort Hotkey", selection: $appState.abortHotkey) {
-                        ForEach(AbortHotkey.allCases) { hk in
-                            Text(hk.displayName).tag(hk)
-                        }
-                    }
-                    .labelsHidden()
-                }
-
-                // C9: Opt-In On-Device System Audio Ear (default OFF, RAM-only, strictly on-demand!)
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle(isOn: $appState.enableSystemAudioEar) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Remember Recent Mac Audio")
-                            Text("Optional · private RAM-only buffer (cleared on sleep; only transcribed when asked)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    if appState.enableSystemAudioEar {
-                        HStack(spacing: 8) {
-                            Text("Buffer")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 52, alignment: .leading)
-                            Picker("Buffer Duration", selection: $appState.systemAudioBufferSeconds) {
-                                Text("30s").tag(30)
-                                Text("60s").tag(60)
-                                Text("90s").tag(90)
-                                Text("120s").tag(120)
-                                Text("180s").tag(180)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                        }
-                    }
-                }
-
-                // C17c: Opt-In Local Personal Memory (`memory.md`)
-                HStack {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Personal Memory (memory.md)")
-                            .font(.subheadline)
-                        Text(memoryClearedNote ? "Memory cleared." : "Say \"Benson, remember that…\" · 0 tokens when empty")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Open") {
-                        JarvisMemoryStore.shared.openInDefaultEditor()
-                    }
-                    .controlSize(.small)
-                    Button("Clear", role: .destructive) {
-                        JarvisMemoryStore.shared.clear()
-                        memoryClearedNote = true
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 2_000_000_000)
-                            memoryClearedNote = false
-                        }
-                    }
-                    .controlSize(.small)
-                }
-
-                // Opt-In Local Voice Shortcuts (`shortcuts.md`)
-                HStack {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Voice Shortcuts (shortcuts.md)")
-                            .font(.subheadline)
-                        Text(shortcutsClearedNote ? "Shortcuts cleared." : "Say \"when I say <phrase>, <action>\" · 0 I/O when empty")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Open") {
-                        JarvisShortcutStore.shared.openInDefaultEditor()
-                    }
-                    .controlSize(.small)
-                    Button("Clear", role: .destructive) {
-                        JarvisShortcutStore.shared.clear()
-                        shortcutsClearedNote = true
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 2_000_000_000)
-                            shortcutsClearedNote = false
-                        }
-                    }
-                    .controlSize(.small)
-                }
-
-                Divider()
-
+            }
+            card("Integration") {
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("MCP Server (`Benson --mcp`)")
@@ -1337,69 +1327,74 @@ public struct SettingsView: View {
                     }
                     .controlSize(.small)
                 }
-
-                HStack {
-                    Text("Browser: \(SystemToolsEngine.defaultBrowserName()) · Msgs: \(appState.sessionTurnCount)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if hasMonthlyUsageStats {
-                        Button("Reset 30d") { appState.resetMonthlyUsage() }
-                            .controlSize(.mini)
-                    }
-                    if !appState.recentLog.isEmpty {
-                        Button("Clear Log") { appState.clearLogs() }
-                            .controlSize(.mini)
-                            .help("Clear the activity log (in memory and on disk)")
-                    }
-                    Button("Refresh") { refreshPermissions() }
-                        .controlSize(.mini)
-                        .help("Refresh macOS permissions and RAM usage")
-                }
-
-                if !appState.recentLog.isEmpty {
-                    Text(appState.recentLog.suffix(8).joined(separator: "\n"))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
-                        .background(Color.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                }
             }
-            .padding(.top, 8)
-            .font(.subheadline)
         }
-        .font(.subheadline.weight(.medium))
     }
 
-    // MARK: - Helpers
+    private var activity: some View {
+        card("Session & usage") {
+            PopoverMemorySubtitleView(isSessionAwake: appState.isSessionAwake)
+            if hasMonthlyUsageStats {
+                Text("This session \(appState.usageStats.formattedCost) · 30 days \(appState.monthlyUsageStats.formattedCost) · \(appState.monthlyUsageStats.cacheHitPercent)% cached")
+                    .font(.callout.monospacedDigit())
+            }
+            HStack {
+                Text("Browser: \(SystemToolsEngine.defaultBrowserName()) · Msgs: \(appState.sessionTurnCount)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if hasMonthlyUsageStats {
+                    Button("Reset 30d") { appState.resetMonthlyUsage() }
+                        .controlSize(.mini)
+                }
+                if !appState.recentLog.isEmpty {
+                    Button("Clear Log") { appState.clearLogs() }
+                        .controlSize(.mini)
+                        .help("Clear the activity log (in memory and on disk)")
+                }
+                Button("Refresh") { refreshPermissions() }
+                    .controlSize(.mini)
+                    .help("Refresh macOS permissions and RAM usage")
+            }
+
+            Divider()
+            if appState.recentLog.isEmpty {
+                Text("No recent activity").foregroundStyle(.secondary)
+            } else {
+                Text(appState.recentLog.suffix(8).joined(separator: "\n"))
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
 
     private func card<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.system(size: 14, weight: .semibold))
             content()
         }
-        .padding(11)
+        .font(.system(size: 13))
+        .padding(15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .panelSurface(colors)
     }
 
     private func permButton(_ title: String, ok: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                    .foregroundStyle(ok ? .green : .orange)
-                Text(title)
-                    .font(.caption.weight(.medium))
+        HStack(spacing: 8) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(ok ? colors.ready : Color.secondary)
+            Text(title)
+            Spacer()
+            if ok {
+                Text("Allowed").foregroundStyle(.secondary)
+            } else {
+                Button("Allow", action: action)
+                    .controlSize(.small)
+                    .accessibilityLabel("Allow \(title)")
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.06), in: Capsule())
         }
-        .buttonStyle(.plain)
-        .help(ok ? "\(title) granted" : "Click to grant \(title)")
+        .frame(minHeight: 24)
     }
 
     private var sileroVADSubtitle: String {

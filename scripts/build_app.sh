@@ -20,7 +20,7 @@ BUNDLE_VERSION="${2:-${BENSON_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-3}}}"
 echo "Building ${APP_NAME} ${BUNDLE_SHORT_VERSION} (${BUNDLE_VERSION}) (release, Apple Silicon)..."
 cd "${ROOT_DIR}"
 BUILD_SCRATCH="${BENSON_BUILD_PATH:-${JARVIS_BUILD_PATH:-${ROOT_DIR}/.build}}"
-SWIFT_EXTRA_ARGS=()
+SWIFT_EXTRA_ARGS=(--arch arm64)
 if [[ "${JARVIS_DISABLE_SPM_SANDBOX:-0}" == "1" ]]; then
   SPM_CACHE="${BUILD_SCRATCH}/spm-cache"
   mkdir -p "${SPM_CACHE}"
@@ -29,7 +29,8 @@ if [[ "${JARVIS_DISABLE_SPM_SANDBOX:-0}" == "1" ]]; then
 fi
 swift build -c release --scratch-path "${BUILD_SCRATCH}" "${SWIFT_EXTRA_ARGS[@]}"
 
-BIN_PATH="${BUILD_SCRATCH}/release/${SWIFT_EXEC_NAME}"
+BIN_DIR="$(swift build -c release --scratch-path "${BUILD_SCRATCH}" "${SWIFT_EXTRA_ARGS[@]}" --show-bin-path)"
+BIN_PATH="${BIN_DIR}/${SWIFT_EXEC_NAME}"
 if [[ ! -f "${BIN_PATH}" ]]; then
   echo "Release binary not found at ${BIN_PATH}" >&2
   exit 1
