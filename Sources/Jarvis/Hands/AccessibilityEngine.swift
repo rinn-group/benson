@@ -242,6 +242,13 @@ public struct AXNodeSnapshot: Sendable, Codable {
             if bounds.contains(CGPoint(x: cx, y: cy)) {
                 let sx = encoded.width / bounds.width
                 let sy = encoded.height / bounds.height
+                if encoded.width <= 1.0 && encoded.height <= 1.0 {
+                    let fx = String(format: "%.3f", Double((cx - bounds.origin.x) * sx))
+                    let fy = String(format: "%.3f", Double((cy - bounds.origin.y) * sy))
+                    let fw = String(format: "%.3f", Double(CGFloat(w) * sx))
+                    let fh = String(format: "%.3f", Double(CGFloat(h) * sy))
+                    return "[\(id)] \(role) \"\(safeTitle.prefix(60))\"\(valPart)\(statePart) @(\(fx),\(fy)) \(fw)x\(fh)"
+                }
                 let px = Int(((cx - bounds.origin.x) * sx).rounded())
                 let py = Int(((cy - bounds.origin.y) * sy).rounded())
                 let pw = max(1, Int((CGFloat(w) * sx).rounded()))
@@ -1314,6 +1321,11 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return rects
     }
 
+    /// Every element of the most recent snapshot, in id order (what the model was shown this turn).
+    public func cachedNodes() -> [AXNodeSnapshot] {
+        lock.withLock { snapshotCache.values.sorted { $0.id < $1.id } }
+    }
+
     /// Return the cached OS-level AX snapshot for `id` so SafetyGate checks real element titles, not LLM claims.
     public func cachedNode(id: Int) -> AXNodeSnapshot? {
         lock.withLock { snapshotCache[id] }
@@ -1661,6 +1673,32 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return Self.asAXElement(attrs[2]) != nil
     }
 
+    /// Role and name of the element that holds keyboard focus (for example `TextField "Message"`), so a result
+    /// can say where typed text went. Never reads the element's value, and returns nil for protected apps.
+    public func focusedElementDescription(
+        privacyShieldEnabled: Bool = true,
+        excludedAppNames: Set<String> = []
+    ) -> String? {
+        guard isTrusted(prompt: false) else { return nil }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let appEl = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.10)
+        var focusedObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
+              let focusedEl = Self.asAXElement(focusedObj) else {
+            return nil
+        }
+        if blockedAppReason(for: focusedEl, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) != nil {
+            return nil
+        }
+        AXUIElementSetMessagingTimeout(focusedEl, 0.10)
+        let attrs = multiAttrs(focusedEl, AXStaticAttrs.shared.hitTestAttrs, count: AXStaticAttrs.shared.hitTestCount)
+        let role = attrs[0] as? String ?? ""
+        let title = Self.firstNonEmptyStrings(attrs[1], attrs[2], attrs[3], attrs[4]) ?? ""
+        let described = TargetResolver.describe(role: role, title: title, redactSecrets: privacyShieldEnabled)
+        return described.isEmpty ? nil : described
+    }
+
     /// Attempt a pure background Accessibility `kAXPressAction` directly at a global point WITHOUT
     /// moving the user's physical mouse cursor (used in Background Mode).
     /// Strictly restricted to discrete non-positional controls (buttons/links/tabs/checkboxes) so positional
@@ -1764,13 +1802,17 @@ public final class AccessibilityEngine: @unchecked Sendable {
         if err == .success {
             return (true, snap?.center, "AXPress #\(id)")
         }
-        if let pt = liveOrCachedCenter(for: el, snap: snap) {
+        let fallback = fallbackClickPoint(for: el, snap: snap)
+        if let pt = fallback.point {
             if backgroundOnly {
                 InputInjector.shared.clickPreservingCursor(at: pt)
                 return (true, pt, "Background click-and-restore on AX #\(id)")
             }
             InputInjector.shared.click(at: pt)
             return (true, pt, "Clicked center of AX #\(id)")
+        }
+        if let staleReason = fallback.staleReason {
+            return (false, nil, staleReason)
         }
         return (false, nil, "AXPress #\(id) failed (\(err.rawValue))")
     }
@@ -1812,7 +1854,11 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 }
             }
         }
-        if let pt = liveOrCachedCenter(for: el, snap: snap) {
+        let fallback = fallbackClickPoint(for: el, snap: snap)
+        if fallback.point == nil, let staleReason = fallback.staleReason {
+            return (false, nil, staleReason)
+        }
+        if let pt = fallback.point {
             if InputInjector.shared.isSecureInputActive() {
                 return (false, pt, "Paused: macOS Secure Input active")
             }
@@ -1964,15 +2010,52 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return Self.extractFrame(posRaw: vals[0], sizeRaw: vals[1])
     }
 
-    private func liveOrCachedCenter(for el: AXUIElement, snap: AXNodeSnapshot?) -> CGPoint? {
+    private static func normalizedRole(_ role: String) -> String {
+        let low = role.lowercased()
+        return low.hasPrefix("ax") ? String(low.dropFirst(2)) : low
+    }
+
+    /// Whether the element now under a remembered centre still looks like the one that was listed there.
+    /// A matching title is enough (a hit-test often lands on the label inside a control); an untitled element
+    /// has to keep its role.
+    public nonisolated static func cachedCenterStillMatches(
+        snapshotRole: String,
+        snapshotTitle: String,
+        hitRole: String,
+        hitTitle: String
+    ) -> Bool {
+        let wanted = snapshotTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let found = hitTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !wanted.isEmpty {
+            guard !found.isEmpty else { return false }
+            return wanted == found || wanted.contains(found) || found.contains(wanted)
+        }
+        return normalizedRole(snapshotRole) == normalizedRole(hitRole)
+    }
+
+    /// Where to click when an AX action could not be performed directly. A live frame is always trusted. When the
+    /// element no longer answers (the UI re-rendered), its remembered centre is used only if the element there
+    /// still matches; otherwise the click is refused, because that spot may now hold a different control.
+    private func fallbackClickPoint(for el: AXUIElement, snap: AXNodeSnapshot?) -> (point: CGPoint?, staleReason: String?) {
         AXUIElementSetMessagingTimeout(el, 0.15)
         if let live = frameAttr(el),
            !live.isEmpty,
            live.origin.x.isFinite, live.origin.y.isFinite,
            live.width.isFinite, live.height.isFinite {
-            return CGPoint(x: live.midX, y: live.midY)
+            return (CGPoint(x: live.midX, y: live.midY), nil)
         }
-        return snap?.center
+        guard let snap else { return (nil, nil) }
+        let pt = snap.center
+        if let hit = hitTestElementDetailed(at: pt),
+           Self.cachedCenterStillMatches(
+               snapshotRole: snap.role,
+               snapshotTitle: snap.title,
+               hitRole: hit.role,
+               hitTitle: hit.title
+           ) {
+            return (pt, nil)
+        }
+        return (nil, "AX #\(snap.id) is gone: the screen changed since it was listed. Re-check the screen and use a current id or x/y.")
     }
 
     private func isSecureField(_ el: AXUIElement, snap: AXNodeSnapshot?) -> Bool {
@@ -2286,5 +2369,56 @@ public final class AccessibilityEngine: @unchecked Sendable {
             excludedAppNames: excludedAppNames,
             privacyShieldEnabled: privacyShieldEnabled
         )
+    }
+
+    /// Returns the global top-left frame of the focused UI element (or an enclosing compact dialog/sheet)
+    /// so floating reply cards can stay clear of active compose boxes and modals.
+    public func focusedElementFrame(
+        excludedAppNames: Set<String> = [],
+        privacyShieldEnabled: Bool = true
+    ) -> CGRect? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let name = front.localizedName ?? ""
+        let bid = front.bundleIdentifier ?? ""
+        if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid) { return nil }
+        if privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: name, bundleID: bid, userExcludedApps: excludedAppNames) {
+            return nil
+        }
+
+        let appEl = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.06)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = Self.asAXElement(focusedRef) else {
+            return nil
+        }
+        AXUIElementSetMessagingTimeout(focused, 0.06)
+        let focusedRect = frameAttr(focused)
+
+        var current = focused
+        for _ in 0..<5 {
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let parent = Self.asAXElement(parentRef) else {
+                break
+            }
+            AXUIElementSetMessagingTimeout(parent, 0.04)
+            var roleRef: CFTypeRef?
+            var subroleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(parent, kAXRoleAttribute as CFString, &roleRef)
+            _ = AXUIElementCopyAttributeValue(parent, kAXSubroleAttribute as CFString, &subroleRef)
+            let role = roleRef as? String ?? ""
+            let subrole = subroleRef as? String ?? ""
+            if role == "AXWindow" || role == "AXApplication" { break }
+            if role == "AXSheet" || role == "AXDialog" || subrole == "AXDialog" || subrole == "AXWebDialog",
+               let rect = frameAttr(parent),
+               rect.width >= 120, rect.height >= 80, rect.width <= 960, rect.height <= 800 {
+                return rect
+            }
+            current = parent
+        }
+
+        guard let rect = focusedRect, rect.width >= 16, rect.height >= 12 else { return nil }
+        return rect
     }
 }

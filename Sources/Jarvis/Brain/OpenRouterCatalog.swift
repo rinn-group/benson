@@ -3,8 +3,15 @@ import Foundation
 enum OpenRouterCatalog {
     static let baseURL = "https://openrouter.ai/api/v1"
     static let defaultModel = "anthropic/claude-haiku-5.5"
+    static let appTitle = "Benson"
+    static let appReferer = "https://github.com/kenveroworks/benson"
+    private static let cacheURL = URL.cachesDirectory.appending(path: "Benson/openrouter-models-v1.json")
 
-    struct Model: Identifiable, Equatable, Sendable {
+    static func usesAnthropicMessagesAPI(modelID: String) -> Bool {
+        modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("anthropic/")
+    }
+
+    struct Model: Identifiable, Equatable, Sendable, Codable {
         let id: String
         let name: String
 
@@ -45,14 +52,38 @@ enum OpenRouterCatalog {
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    static func fetch() async throws -> [Model] {
-        guard let url = URL(string: baseURL + "/models") else { throw URLError(.badURL) }
-        let session = LLMNetworking.makeHardenedSession(requestTimeout: 12, resourceTimeout: 20)
-        defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(from: url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+    @concurrent
+    static func cachedModels(at url: URL = cacheURL) async -> [Model] {
+        guard let data = try? Data(contentsOf: url),
+              let catalog = try? JSONDecoder().decode([Model].self, from: data),
+              catalog.allSatisfy({ !$0.id.isEmpty && !$0.id.hasSuffix(":batch") }),
+              Set(catalog.map(\.id)).count == catalog.count else { return [] }
+        return catalog
+    }
+
+    static func updateCache(from data: Data, at url: URL) throws -> [Model] {
         let catalog = try models(from: data)
         guard !catalog.isEmpty else { throw URLError(.cannotParseResponse) }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(catalog).write(to: url, options: .atomic)
+        } catch {
+            // A read-only or full cache directory must not hide a valid live catalog.
+        }
         return catalog
+    }
+
+    @concurrent
+    static func fetch() async throws -> [Model] {
+        guard let url = URL(string: baseURL + "/models") else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.setValue(appTitle, forHTTPHeaderField: "X-Title")
+        req.setValue(appReferer, forHTTPHeaderField: "HTTP-Referer")
+        let session = LLMNetworking.makeHardenedSession(requestTimeout: 12, resourceTimeout: 20)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: req)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        try Task.checkCancellation()
+        return try updateCache(from: data, at: cacheURL)
     }
 }

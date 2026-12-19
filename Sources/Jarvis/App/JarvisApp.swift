@@ -15,6 +15,11 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     private var cancellables: Set<AnyCancellable> = []
     private var memTimer: Task<Void, Never>?
     private var appBeforePopover: NSRunningApplication?
+    private var parakeetUnloadTask: Task<Void, Never>?
+    private var updateCheckTask: Task<Void, Never>?
+    private var lockObservers: [NSObjectProtocol] = []
+    private var wasListeningBeforeLock = false
+    private var unlockResumeRetryTask: Task<Void, Never>?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         let state = AppState.shared
@@ -25,6 +30,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             AppState.shared.setReplyHoverPaused(paused)
         }
         StatusPillController.shared.start(appState: state)
+        RestingTypeBarController.shared.start(appState: state)
 
         WakeAndSTTManager.shared.onCommandReady = { command, fromOpenSession in
             JarvisOrchestrator.shared.handleUserCommand(command, fromOpenSession: fromOpenSession)
@@ -115,7 +121,6 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             state.permissions.screenRecording = ScreenVisionEngine.shared.hasScreenRecordingPermission()
             state.refreshMemoryUsage()
 
-            // First-run polish: open the menu-bar popover automatically only if setup/permissions still need attention.
             let needsSetup = Self.needsSetup(
                 providerChoice: state.providerChoice,
                 hasAnthropicKey: state.hasAnthropicKey,
@@ -127,9 +132,27 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 hasAccessibility: state.permissions.accessibility,
                 hasScreenRecording: state.permissions.screenRecording
             )
-            if needsSetup {
+            let needsVoicePack = OnboardingWindowController.needsVoicePack(
+                sttMode: state.sttMode,
+                isParakeetInstalled: state.isParakeetInstalled,
+                isSileroVADInstalled: state.isSileroVADInstalled,
+                useSileroVAD: state.useSileroVAD
+            )
+            if let startStep = OnboardingWindowController.autoPresentStep(
+                hasCompletedOnboarding: state.hasCompletedOnboarding,
+                needsSetup: needsSetup,
+                needsVoicePack: needsVoicePack
+            ) {
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                self.showPopover()
+                OnboardingWindowController.shared.show(startStep: startStep)
+            } else {
+                if !state.hasCompletedOnboarding && !needsSetup && !needsVoicePack {
+                    state.hasCompletedOnboarding = true
+                }
+                if needsSetup {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    self.showPopover()
+                }
             }
         }
 
@@ -140,6 +163,47 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 self?.refreshMenuBarAppearance()
             }
             .store(in: &cancellables)
+
+        // The menu bar also reflects things that used to be invisible: a mic that will not start,
+        // the last error, an available update, and listening paused while the Mac is locked.
+        state.$micFailureNote
+            .combineLatest(state.$lastErrorSummary, state.$availableUpdateTag, state.$isListeningPausedForLock)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _, _, _ in
+                self?.refreshMenuBarAppearance()
+            }
+            .store(in: &cancellables)
+
+        // Voice pack download progress, refreshed at most once a second.
+        state.$isParakeetDownloading
+            .combineLatest(state.$parakeetDownloadFraction)
+            .throttle(for: .seconds(1), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] _, _ in
+                self?.refreshMenuBarAppearance()
+            }
+            .store(in: &cancellables)
+
+        // The keyboard confirm (Control+Option+Return) exists only while a confirmation is pending.
+        state.$pendingConfirmation
+            .map { $0 != nil }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { pending in
+                InputInjector.shared.setConfirmationHotkeysActive(pending)
+            }
+            .store(in: &cancellables)
+
+        // A changed microphone preference restarts capture on the chosen device.
+        state.$preferredInputDeviceUID
+            .combineLatest(state.$preferBuiltInMicWithBluetooth)
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { _, _ in
+                WakeAndSTTManager.shared.applyInputDevicePreferenceChange()
+            }
+            .store(in: &cancellables)
+
+        installLockAndPowerObservers()
 
         NotificationCenter.default.publisher(for: .bensonOpenSettingsPopover)
             .receive(on: RunLoop.main)
@@ -259,17 +323,15 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
             .store(in: &cancellables)
 
-        // Auto-load local Parakeet Ultra onto Apple Neural Engine on wake (for Parakeet & Hybrid Earlybird modes)
-        // and unload completely on 60s sleep (~45 MB idle RAM).
+        // Auto-load local Parakeet onto the Apple Neural Engine on wake (Parakeet and hybrid Earlybird modes).
+        // After the session sleeps it stays loaded for a few minutes so the next command does not wait
+        // for a reload, then unloads (~45 MB idle RAM). In Low Power Mode or under thermal pressure it
+        // unloads right away.
         state.$isSessionAwake
             .combineLatest(state.$sttMode)
             .receive(on: RunLoop.main)
-            .sink { isAwake, mode in
-                if isAwake && (mode == .parakeet || mode == .earlybird) {
-                    ParakeetLocalSTT.shared.warmLoadIfInstalled()
-                } else {
-                    ParakeetLocalSTT.shared.unloadFromMemory()
-                }
+            .sink { [weak self] isAwake, mode in
+                self?.syncParakeetResidency(isAwake: isAwake, mode: mode)
             }
             .store(in: &cancellables)
 
@@ -285,6 +347,76 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 WakeAndSTTManager.shared.syncSTTMode()
             }
             .store(in: &cancellables)
+
+        state.$parakeetModelChoice
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { choice in
+                ParakeetLocalSTT.shared.selectModelChoice(choice)
+            }
+            .store(in: &cancellables)
+
+        // Auto-clear HUD annotations when the user switches away from or quits the annotated app.
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .receive(on: RunLoop.main)
+            .sink { note in
+                let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                AppState.shared.handleWorkspaceAppChanged(activePID: pid)
+            }
+            .store(in: &cancellables)
+        wsCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)
+            .receive(on: RunLoop.main)
+            .sink { note in
+                let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                AppState.shared.handleWorkspaceAppChanged(terminatedPID: pid)
+            }
+            .store(in: &cancellables)
+
+        // Passive, read-only check for a newer GitHub release shortly after launch, then once a day
+        // while Benson keeps running (no telemetry or auto-install).
+        updateCheckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            while !Task.isCancelled {
+                guard self != nil else { return }
+                if let latest = await UpdateChecker.checkForUpdate() {
+                    AppState.shared.availableUpdateTag = latest
+                }
+                UpdateChecker.lastCheckedAt = Date()
+                // Sleep in hour steps so a Mac that slept through the interval still checks soon after waking.
+                while !Task.isCancelled,
+                      !UpdateChecker.shouldCheck(now: Date(), lastCheckedAt: UpdateChecker.lastCheckedAt) {
+                    try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+                }
+            }
+        }
+
+        // macOS window restoration re-opens the SwiftUI `Settings` scene window at launch whenever
+        // the app was last terminated with it visible (the saved state is keyed by bundle ID, so it
+        // survives rebuilds and reinstalls, and force-quits preserve it indefinitely). Benson's
+        // settings window is on-demand only (⌘, / quick menu), so dismiss any restored instance —
+        // restoration can complete slightly after didFinishLaunching, hence the second sweep.
+        Task { @MainActor [weak self] in
+            guard self != nil else { return }
+            Self.dismissRestoredSettingsWindow()
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            Self.dismissRestoredSettingsWindow()
+        }
+    }
+
+    /// Closes the SwiftUI Settings-scene window if macOS window restoration re-opened it at launch.
+    /// The system tags every `Settings` scene window with this identifier (and the same
+    /// frame-autosave name — visible as the `NSWindow Frame com_apple_SwiftUI_Settings_window`
+    /// prefs key), so either match identifies it.
+    static func dismissRestoredSettingsWindow() {
+        let settingsWindowID = "com_apple_SwiftUI_Settings_window"
+        for window in NSApp.windows
+        where window.identifier?.rawValue == settingsWindowID || window.frameAutosaveName == settingsWindowID {
+            window.isRestorable = false
+            window.close()
+        }
     }
 
     private func currentPopoverCGFrame() -> CGRect? {
@@ -348,10 +480,49 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     }
 
     private nonisolated static func wireHardwareCallbacks() {
+        InputInjector.shared.onNotchHotkeyRegistration = { hotkey, registered in
+            DispatchQueue.main.async {
+                let state = AppState.shared
+                guard state.notchBarHotkey == hotkey else { return }
+                let failed: NotchBarHotkey? = registered ? nil : hotkey
+                if state.failedNotchBarHotkey != failed { state.failedNotchBarHotkey = failed }
+            }
+        }
         InputInjector.shared.onDoubleEscapeAbort = {
             Task { @MainActor in
+                // Esc twice in another app must do nothing while Benson is idle (no chime, no hidden undo chip).
+                let state = AppState.shared
+                let activity = KeyboardAbortPolicy.Activity(
+                    phase: state.phase,
+                    hasRunningTask: JarvisOrchestrator.shared.hasRunningTask,
+                    hasPendingConfirmation: state.pendingConfirmation != nil,
+                    isSpeaking: DarianTTSPlayer.shared.isSpeaking,
+                    isCommandBarVisible: NotchCommandBarController.shared.isVisible,
+                    isGuideActive: GuideModeController.shared.isActive,
+                    isRecording: state.isScreenRecording || (state.screenRecordingCountdown ?? 0) > 0,
+                    isReplyStreaming: state.isReplyStreaming
+                )
+                guard KeyboardAbortPolicy.shouldAct(activity) else { return }
                 NotchCommandBarController.shared.hide(restoreFocus: false)
                 JarvisOrchestrator.shared.emergencyStop(reason: "Stopped via keyboard.")
+            }
+        }
+        InputInjector.shared.onConfirmationHotkey = { approved in
+            Task { @MainActor in
+                guard AppState.shared.pendingConfirmation != nil else { return }
+                if !approved {
+                    SafetyGate.shared.resolveConfirmation(approved: false)
+                    return
+                }
+                // Same 300 ms reading delay as the Confirm button, and never right after one of
+                // Benson's own key events.
+                let shownFor = SafetyGate.shared.confirmationStartedAt.map { Date().timeIntervalSince($0) }
+                guard InputInjector.shouldAcceptConfirmHotkey(
+                    now: CFAbsoluteTimeGetCurrent(),
+                    lastSyntheticKeyAt: InputInjector.shared.lastSyntheticKeyEventAt,
+                    secondsSinceCardAppeared: shownFor
+                ) else { return }
+                SafetyGate.shared.resolveConfirmation(approved: true)
             }
         }
         InputInjector.shared.onManualWakeHotkey = {
@@ -361,7 +532,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         }
         InputInjector.shared.onHumanMouseOverride = {
             Task { @MainActor in
-                JarvisOrchestrator.shared.emergencyStop(reason: "Paused — you moved the mouse.")
+                JarvisOrchestrator.shared.pauseForUserTakeover()
             }
         }
         InputInjector.shared.onCursorGlideFrame = { pt in
@@ -414,6 +585,10 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 self?.closePopover()
                 NotchCommandBarController.shared.show(preferredPreviousApp: prior)
             },
+            onRerunSetup: { [weak self] in
+                self?.closePopover()
+                OnboardingWindowController.shared.show(startStep: 0)
+            },
             onQuit: { [weak self] in
                 self?.quitApp()
             }
@@ -440,7 +615,9 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         case .sleeping:
             if state.activeWatcherSummary != nil {
                 symbolName = "eye.circle.fill"
-            } else if !state.isWakeListeningEnabled {
+            } else if state.micFailureNote != nil {
+                symbolName = "mic.slash.circle.fill"
+            } else if !state.isWakeListeningEnabled || state.isListeningPausedForLock {
                 symbolName = "waveform.slash"
             } else {
                 symbolName = state.isSessionAwake ? "waveform.circle.fill" : "waveform.circle"
@@ -456,8 +633,198 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             button.image = img
             button.imagePosition = .imageLeading
         }
-        button.title = " Benson"
-        button.toolTip = state.activeWatcherSummary
+        // A small arrow marks an available update without the user having to open Settings.
+        button.title = state.availableUpdateTag == nil ? " Benson" : " Benson ↑"
+        button.toolTip = Self.menuBarTooltip(
+            watcher: state.activeWatcherSummary,
+            micFailure: state.micFailureNote,
+            lastError: state.lastErrorSummary,
+            lastErrorAt: state.lastErrorAt,
+            updateTag: state.availableUpdateTag,
+            pausedForLock: state.isListeningPausedForLock,
+            openMicActive: state.isSessionAwake && state.phase == .sleeping,
+            voicePackProgress: state.isParakeetDownloading
+                ? (state.parakeetStatusNote.isEmpty ? "Downloading the voice pack" : state.parakeetStatusNote)
+                : nil
+        )
+        button.setAccessibilityLabel(Self.menuBarAccessibilityLabel(phase: state.phase, listening: state.isWakeListeningEnabled))
+    }
+
+    /// Tooltip lines for the menu-bar item, most urgent first. Nil when there is nothing to say.
+    public nonisolated static func menuBarTooltip(
+        watcher: String?,
+        micFailure: String?,
+        lastError: String?,
+        lastErrorAt: Date?,
+        updateTag: String?,
+        pausedForLock: Bool,
+        openMicActive: Bool,
+        voicePackProgress: String? = nil,
+        now: Date = Date()
+    ) -> String? {
+        var lines: [String] = []
+        if let micFailure, !micFailure.isEmpty {
+            lines.append("Microphone: \(micFailure)")
+        }
+        if let watcher, !watcher.isEmpty {
+            lines.append(watcher)
+        }
+        if pausedForLock {
+            lines.append("Listening is paused while the Mac is locked or asleep")
+        } else if openMicActive {
+            lines.append("Listening for follow-ups without the wake word")
+        }
+        // An old error is history, not status: show it for an hour.
+        if let lastError, !lastError.isEmpty, let at = lastErrorAt, now.timeIntervalSince(at) < 3_600 {
+            let minutes = max(0, Int(now.timeIntervalSince(at) / 60))
+            let when = minutes == 0 ? "just now" : "\(minutes) min ago"
+            lines.append("Last problem (\(when)): \(lastError)")
+        }
+        if let voicePackProgress, !voicePackProgress.isEmpty {
+            lines.append(voicePackProgress)
+        }
+        if let updateTag, !updateTag.isEmpty {
+            lines.append("Update available: \(updateTag)")
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    public nonisolated static func menuBarAccessibilityLabel(phase: JarvisPhase, listening: Bool) -> String {
+        switch phase {
+        case .sleeping: return listening ? "Benson, ready" : "Benson, listening off"
+        case .listening: return "Benson, listening"
+        case .thinking: return "Benson, thinking"
+        case .acting: return "Benson, working"
+        case .confirming: return "Benson, waiting for confirmation"
+        case .error: return "Benson, problem"
+        }
+    }
+
+    // MARK: - Parakeet residency
+
+    private func syncParakeetResidency(isAwake: Bool, mode: STTProviderMode) {
+        let usesParakeet = (mode == .parakeet || mode == .earlybird)
+        parakeetUnloadTask?.cancel()
+        parakeetUnloadTask = nil
+        switch ParakeetResidency.decide(isSessionAwake: isAwake, modeUsesParakeet: usesParakeet, power: .current) {
+        case .load:
+            ParakeetLocalSTT.shared.warmLoadIfInstalled()
+        case .unloadNow:
+            ParakeetLocalSTT.shared.unloadFromMemory()
+        case .unloadAfter(let seconds):
+            parakeetUnloadTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                self.parakeetUnloadTask = nil
+                if !AppState.shared.isSessionAwake {
+                    ParakeetLocalSTT.shared.unloadFromMemory()
+                }
+            }
+        }
+    }
+
+    // MARK: - Lock, display sleep and power
+
+    /// Pauses wake listening while the Mac is locked or the display is asleep (nobody can see what
+    /// Benson would do), and eases off when the system asks apps to save power.
+    private func installLockAndPowerObservers() {
+        guard lockObservers.isEmpty else { return }
+        let distributed = DistributedNotificationCenter.default()
+        let workspace = NSWorkspace.shared.notificationCenter
+        let local = NotificationCenter.default
+
+        func observe(_ center: NotificationCenter, _ name: Notification.Name, _ handler: @escaping @MainActor (JarvisAppDelegate) -> Void) {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    handler(self)
+                }
+            }
+            lockObservers.append(token)
+        }
+
+        observe(distributed, Notification.Name("com.apple.screenIsLocked")) { $0.pauseListeningForLock(reason: "screen locked") }
+        observe(distributed, Notification.Name("com.apple.screenIsUnlocked")) { $0.resumeListeningAfterLock(retryIfStillLocked: true) }
+        observe(workspace, NSWorkspace.screensDidSleepNotification) { $0.pauseListeningForLock(reason: "display asleep") }
+        observe(workspace, NSWorkspace.screensDidWakeNotification) { $0.resumeListeningAfterLock(retryIfStillLocked: false) }
+        observe(workspace, NSWorkspace.sessionDidResignActiveNotification) { $0.pauseListeningForLock(reason: "user switched") }
+        observe(workspace, NSWorkspace.sessionDidBecomeActiveNotification) { $0.resumeListeningAfterLock(retryIfStillLocked: true) }
+        observe(local, Notification.Name.NSProcessInfoPowerStateDidChange) { $0.handlePowerStateChanged() }
+        observe(local, ProcessInfo.thermalStateDidChangeNotification) { $0.handlePowerStateChanged() }
+    }
+
+    private func pauseListeningForLock(reason: String) {
+        unlockResumeRetryTask?.cancel()
+        unlockResumeRetryTask = nil
+        let state = AppState.shared
+        guard state.pauseListeningWhenLocked, !state.isListeningPausedForLock else { return }
+        wasListeningBeforeLock = WakeAndSTTManager.shared.isRunning
+        state.isListeningPausedForLock = true
+        if state.isSessionAwake {
+            state.isSessionAwake = false
+        }
+        if wasListeningBeforeLock {
+            WakeAndSTTManager.shared.stopListening()
+        }
+        state.appendLog("Listening paused (\(reason))")
+    }
+
+    private func resumeListeningAfterLock(retryIfStillLocked: Bool = false) {
+        unlockResumeRetryTask?.cancel()
+        unlockResumeRetryTask = nil
+        let state = AppState.shared
+        guard state.isListeningPausedForLock else { return }
+        // The display can wake while the screen is still locked; stay paused until it is unlocked.
+        if Self.isScreenLocked() {
+            if retryIfStillLocked {
+                // `com.apple.screenIsUnlocked` can arrive slightly before CGSession clears the lock flag.
+                // Retry at 250 ms and 1.0 s so listening reliably resumes after unlock.
+                unlockResumeRetryTask = Task { @MainActor [weak self] in
+                    let retryDelaysNs: [UInt64] = [250_000_000, 750_000_000]
+                    for delayNs in retryDelaysNs {
+                        try? await Task.sleep(nanoseconds: delayNs)
+                        guard !Task.isCancelled, let self else { return }
+                        guard AppState.shared.isListeningPausedForLock else {
+                            self.unlockResumeRetryTask = nil
+                            return
+                        }
+                        if !Self.isScreenLocked() {
+                            self.unlockResumeRetryTask = nil
+                            self.finishResumingListeningAfterLock()
+                            return
+                        }
+                    }
+                    self?.unlockResumeRetryTask = nil
+                }
+            }
+            return
+        }
+        finishResumingListeningAfterLock()
+    }
+
+    private func finishResumingListeningAfterLock() {
+        let state = AppState.shared
+        guard state.isListeningPausedForLock else { return }
+        state.isListeningPausedForLock = false
+        if wasListeningBeforeLock && state.isWakeListeningEnabled && !WakeAndSTTManager.shared.isRunning {
+            WakeAndSTTManager.shared.startListening()
+        }
+        wasListeningBeforeLock = false
+        state.appendLog("Listening resumed")
+    }
+
+    /// True while the login window owns the screen (locked, or at the fast-user-switching screen).
+    private static func isScreenLocked() -> Bool {
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let locked = info["CGSSessionScreenIsLocked"] as? Bool { return locked }
+        if let locked = info["CGSSessionScreenIsLocked"] as? Int { return locked != 0 }
+        return false
+    }
+
+    private func handlePowerStateChanged() {
+        let power = VoicePowerPolicy.current
+        AppState.shared.appendLog("Power: \(power.summary)")
+        syncParakeetResidency(isAwake: AppState.shared.isSessionAwake, mode: AppState.shared.sttMode)
     }
 
     @objc private func handleStatusBarClick(_ sender: AnyObject?) {
@@ -519,11 +886,21 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         closePopover()
         let menu = NSMenu()
 
-        let barItem = NSMenuItem(title: "Notch Command Bar (Option + Space)", action: #selector(menuNotchBar), keyEquivalent: "")
+        if let updateTag = AppState.shared.availableUpdateTag {
+            let updateItem = NSMenuItem(title: "Update Available: \(updateTag)…", action: #selector(menuOpenUpdate), keyEquivalent: "")
+            updateItem.target = self
+            menu.addItem(updateItem)
+            menu.addItem(.separator())
+        }
+
+        // Shortcuts live in the standard key-equivalent column (HIG "Menus"), not in titles.
+        let barItem = NSMenuItem(title: "Notch Command Bar", action: #selector(menuNotchBar), keyEquivalent: " ")
+        barItem.keyEquivalentModifierMask = [.option]
         barItem.target = self
         menu.addItem(barItem)
 
-        let stopItem = NSMenuItem(title: "Stop (Option + Esc / Esc×2)", action: #selector(menuEmergencyStop), keyEquivalent: "")
+        let stopItem = NSMenuItem(title: "Stop (or press Esc twice)", action: #selector(menuEmergencyStop), keyEquivalent: "\u{1B}")
+        stopItem.keyEquivalentModifierMask = [.option]
         stopItem.target = self
         menu.addItem(stopItem)
 
@@ -550,11 +927,28 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
 
         menu.addItem(.separator())
 
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
         let quitItem = NSMenuItem(title: "Quit Benson", action: #selector(menuQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 5), in: button)
+    }
+
+    /// Opens the standard SwiftUI Settings window (the `Settings` scene in `JarvisApp`),
+    /// per the macOS convention of a real settings window distinct from the quick-status popover.
+    @objc private func menuOpenSettings() {
+        NSApp.activate(ignoringOtherApps: true)
+        if !NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) {
+            NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
+        }
+    }
+
+    @objc private func menuOpenUpdate() {
+        NSWorkspace.shared.open(UpdateChecker.releasesPageURL)
     }
 
     @objc private func menuNotchBar() {
@@ -590,6 +984,10 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     private func quitApp() {
         memTimer?.cancel()
         memTimer = nil
+        parakeetUnloadTask?.cancel()
+        updateCheckTask?.cancel()
+        unlockResumeRetryTask?.cancel()
+        unlockResumeRetryTask = nil
         DarianTTSPlayer.shared.stop()
         LocalWatcherManager.shared.cancelAll(silent: true)
         GuideModeController.shared.stop(completed: false)

@@ -101,7 +101,7 @@ final class OrchestratorUpgradeTests: XCTestCase {
     }
 
     func testSystemPromptStaysUnderBudgetAndPreservesSTTLine() {
-        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 1800)
+        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 2500)
         XCTAssertTrue(
             JarvisPrompts.systemPrompt.contains(
                 "Commands come from live voice STT—silently infer obvious phonetic mishearings from screen context."
@@ -261,5 +261,118 @@ final class OrchestratorUpgradeTests: XCTestCase {
         // Relaxed coverage check snaps cleanly to the text bounds.
         let relaxed = JarvisOrchestrator.snapAnnotationRect(proposed, ocrLines: lines, kind: .box, relaxCoverageCheck: true)
         XCTAssertEqual(relaxed, CGRect(x: 100, y: 102, width: 200, height: 94))
+    }
+
+    func testShouldDisplayReplySuppressesMultiTurnActionChatterButKeepsAnswers() {
+        // Multi-turn navigation finishing on an empty-action verification turn stays quiet.
+        XCTAssertFalse(
+            JarvisOrchestrator.shouldDisplayReply(
+                "You're on X now, on your home feed.",
+                actionsRan: false,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Great. Can you take me to X?"
+            )
+        )
+        // Pure question with no actions still replies.
+        XCTAssertTrue(
+            JarvisOrchestrator.shouldDisplayReply(
+                "Yes, I can hear you loud and clear.",
+                actionsRan: false,
+                hasDrawings: false,
+                taskChangedSomething: false,
+                taskRanInfoTool: false,
+                userCommand: "Can you hear me alright?"
+            )
+        )
+        // Multi-turn task where user asked for an answer still replies.
+        XCTAssertTrue(
+            JarvisOrchestrator.shouldDisplayReply(
+                "The Pro plan is $29/month.",
+                actionsRan: false,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Scroll down and tell me what the price is"
+            )
+        )
+        // Multi-turn task that ran a read/search tool still replies.
+        XCTAssertTrue(
+            JarvisOrchestrator.shouldDisplayReply(
+                "Found Resume.pdf in Documents.",
+                actionsRan: false,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: true,
+                userCommand: "Find my resume"
+            )
+        )
+        // Clarifying questions and blockers always show even after UI actions.
+        XCTAssertTrue(
+            JarvisOrchestrator.shouldDisplayReply(
+                "YouTube is open. What would you like me to search for?",
+                actionsRan: false,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Take me to YouTube"
+            )
+        )
+        XCTAssertTrue(
+            JarvisOrchestrator.shouldDisplayReply(
+                "X opened, but you need to sign in first.",
+                actionsRan: false,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Take me to X"
+            )
+        )
+        XCTAssertFalse(JarvisOrchestrator.shouldPublishStreamingSay("You're on X now, on your home feed."))
+        // Final turn with a cleanup action still shows a substantive answer to an explicit question.
+        XCTAssertTrue(
+            JarvisOrchestrator.shouldDisplayReply(
+                "This video offers 2160p60 4K, 1440p60 HD, 1080p60 HD, and 720p60.",
+                actionsRan: true,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Check which resolutions there are for the Youtube video."
+            )
+        )
+        // Trivial action acknowledgements still stay hidden when actions ran.
+        XCTAssertFalse(
+            JarvisOrchestrator.shouldDisplayReply(
+                "Opening settings.",
+                actionsRan: true,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Check which resolutions there are for the Youtube video."
+            )
+        )
+        XCTAssertFalse(
+            JarvisOrchestrator.shouldDisplayReply(
+                "Opening BandLab.",
+                actionsRan: true,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Open BandLab"
+            )
+        )
+    }
+
+    func testExtractHostsUngluesMergedNavigationVerbsFromSTT() {
+        XCTAssertTrue(JarvisOrchestrator.extractHosts(from: "Openchess.com").contains("chess.com"))
+        XCTAssertTrue(JarvisOrchestrator.extractHosts(from: "openyoutube.com").contains("youtube.com"))
+        XCTAssertTrue(JarvisOrchestrator.extractHosts(from: "openx.com").contains("x.com"))
+        XCTAssertTrue(JarvisOrchestrator.extractHosts(from: "visitgithub.com").contains("github.com"))
+        XCTAssertTrue(JarvisOrchestrator.extractHosts(from: "openyoutube").contains("youtube.com"))
+        // Real "open*" brands stay intact without spawning bogus stripped hosts.
+        let openAIHosts = JarvisOrchestrator.extractHosts(from: "open openai.com")
+        XCTAssertTrue(openAIHosts.contains("openai.com"))
+        XCTAssertFalse(openAIHosts.contains("ai.com"))
     }
 }

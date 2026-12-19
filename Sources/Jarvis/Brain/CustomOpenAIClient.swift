@@ -3,13 +3,16 @@ import Foundation
 /// Universal OpenAI-compatible Chat Completions client (`/chat/completions`):
 /// - SSE streaming tool calls (`"stream": true`) with cached per-(host, model) capability negotiation
 /// - Zero-cost TLS pre-warming + cached base64 images
-/// - Works out-of-the-box with OpenRouter, Google Gemini OpenAI-compat, Groq, Cerebras, & local Ollama / MLX
+/// - Works out-of-the-box with OpenRouter, Google Gemini OpenAI-compat, Groq, Cerebras, & local
+///   Ollama / LM Studio / MLX / oMLX servers (a saved API key is attached over plain HTTP for
+///   loopback-only endpoints, e.g. `omlx serve --api-key ...` on 127.0.0.1)
 public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
     public static let shared = CustomOpenAIClient()
 
     private struct EndpointCapabilities: Sendable {
         var forceToolChoice: Bool = true
         var includeReasoningEffort: Bool = true
+        var includeThinkingToggle: Bool = true
         var supportsStreaming: Bool = true
     }
 
@@ -52,6 +55,60 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         throw LLMClientError.invalidEndpoint("HTTPS is required for non-local Custom endpoints to protect your API key")
     }
 
+    /// True when the saved API key should be attached as a `Bearer` header for this endpoint.
+    /// Keys are always sent over HTTPS. They are also sent over plain HTTP to loopback endpoints
+    /// (localhost / 127.0.0.1 / ::1), where traffic never leaves the machine, so keyed local servers
+    /// such as `omlx serve --api-key ...` (default `http://127.0.0.1:8000/v1`) authenticate.
+    /// Non-local HTTP endpoints are rejected outright by `validateEndpointSecurity`, so a key can
+    /// never travel in plaintext across a network. The key check in Settings follows the same rule.
+    public static func shouldAttachBearerKey(_ apiKey: String, scheme: String?, isLocal: Bool) -> Bool {
+        guard !apiKey.isEmpty, let scheme = scheme?.lowercased() else { return false }
+        return scheme == "https" || (isLocal && scheme == "http")
+    }
+
+    /// OpenAI-compatible `/models` URL for a base URL such as `http://127.0.0.1:8000/v1`
+    /// (oMLX / LM Studio / Ollama `/v1` / mlx servers). Accepts a full `/chat/completions` URL too.
+    public static func modelsURL(from rawBaseURL: String?) -> URL? {
+        guard let trimmed = rawBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        let stripped = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let suffix = "/chat/completions"
+        let base = stripped.hasSuffix(suffix) ? String(stripped.dropLast(suffix.count)) : stripped
+        guard !base.isEmpty else { return nil }
+        return URL(string: "\(base)/models")
+    }
+
+    public static let ollamaBaseURL = "http://localhost:11434/v1"
+
+    /// Which server Settings' "Detect Models" should probe. A blank Base URL, or the untouched
+    /// default (OpenRouter, which has its own tab and model picker), falls back to Ollama so one
+    /// click still finds a local Ollama. `isFallback` means the user did not point Benson at this
+    /// server, so the saved key must not be sent to it.
+    public static func modelDetectionTarget(configuredBaseURL: String?) -> (baseURL: String, isFallback: Bool) {
+        let trimmed = (configuredBaseURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return (ollamaBaseURL, true) }
+        if let host = URL(string: trimmed)?.host?.lowercased(),
+           host == "openrouter.ai" || host.hasSuffix(".openrouter.ai") {
+            return (ollamaBaseURL, true)
+        }
+        return (trimmed, false)
+    }
+
+    /// Guidance for a 401/403 from a local endpoint, where the usual cause is a server started with
+    /// an API key (oMLX `--api-key`, LM Studio, llama.cpp) and no matching key saved in Benson.
+    /// Cloud endpoints get no hint: their own error body already says what is wrong, and their key
+    /// may live on a different Settings tab.
+    public static func authenticationFailureHint(status: Int, isLocal: Bool) -> String? {
+        guard isLocal, status == 401 || status == 403 else { return nil }
+        return "Authentication failed (HTTP \(status)). If this local server requires an API key (for example oMLX started with --api-key), save the matching key in Settings → Advanced → API Key."
+    }
+
+    /// Sanitized error body, plus the hint above for a 401/403 from a local endpoint.
+    public static func describeHTTPFailure(status: Int, body: String, isLocal: Bool) -> String {
+        guard let hint = authenticationFailureHint(status: status, isLocal: isLocal) else { return body }
+        return body.isEmpty ? hint : "\(hint)\n\(body)"
+    }
+
     private func capKey(url: URL, modelID: String) -> String {
         "\(url.host?.lowercased() ?? "")|\(modelID.lowercased())"
     }
@@ -76,15 +133,17 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             endpointURL: endpointURL,
             forceToolChoice: caps.forceToolChoice,
             includeReasoningEffort: caps.includeReasoningEffort,
+            includeThinkingToggle: caps.includeThinkingToggle,
             isLocal: isLocal
         )
 
         let finalData: Data
-        if (status == 400 || status == 422) && (caps.forceToolChoice || caps.includeReasoningEffort) {
+        if (status == 400 || status == 422) && (caps.forceToolChoice || caps.includeReasoningEffort || caps.includeThinkingToggle) {
             capLock.withLock {
                 var c = capabilities[key] ?? EndpointCapabilities()
                 c.forceToolChoice = false
                 c.includeReasoningEffort = false
+                c.includeThinkingToggle = false
                 capabilities[key] = c
             }
             let retry = try await sendRequest(
@@ -92,24 +151,26 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 endpointURL: endpointURL,
                 forceToolChoice: false,
                 includeReasoningEffort: false,
+                includeThinkingToggle: false,
                 isLocal: isLocal
             )
             guard (200..<300).contains(retry.status) else {
                 let errText = LLMNetworking.scrubErrorBody(String(decoding: retry.data, as: UTF8.self), secretKey: payload.apiKey)
-                throw LLMClientError.httpError(retry.status, errText)
+                throw LLMClientError.httpError(retry.status, Self.describeHTTPFailure(status: retry.status, body: errText, isLocal: isLocal))
             }
             finalData = retry.data
         } else if (200..<300).contains(status) {
             finalData = data
         } else {
             let errText = LLMNetworking.scrubErrorBody(String(decoding: data, as: UTF8.self), secretKey: payload.apiKey)
-            throw LLMClientError.httpError(status, errText)
+            throw LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText, isLocal: isLocal))
         }
 
         let parsed = try parseChatCompletionsResponse(
             finalData,
             modelID: payload.modelID,
-            isLocalEndpoint: isLocal
+            isLocalEndpoint: isLocal,
+            endpointURL: endpointURL
         )
         let elapsed = start.duration(to: clock.now)
         let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
@@ -134,6 +195,15 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
         onSayDelta: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponseResult {
+        try await executePlanStreaming(payload, onActionReady: onActionReady, onSayDelta: onSayDelta, onIgnoreKnown: { _ in })
+    }
+
+    public func executePlanStreaming(
+        _ payload: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void,
+        onIgnoreKnown: @escaping @Sendable (Bool) -> Void
+    ) async throws -> LLMResponseResult {
         guard let endpointURL = Self.resolvedEndpointURL(from: payload.customBaseURL) else {
             throw LLMClientError.invalidEndpoint(payload.customBaseURL ?? "(empty)")
         }
@@ -153,35 +223,26 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         let start = clock.now
 
         func makeStreamingRequest(for c: EndpointCapabilities) throws -> URLRequest {
-            var body = buildRequestBody(
-                payload,
+            try makeURLRequest(
+                payload: payload,
+                endpointURL: endpointURL,
                 forceToolChoice: c.forceToolChoice,
                 includeReasoningEffort: c.includeReasoningEffort,
-                isLocal: isLocal
+                includeThinkingToggle: c.includeThinkingToggle,
+                isLocal: isLocal,
+                streaming: true
             )
-            body["stream"] = true
-
-            var req = URLRequest(url: endpointURL)
-            req.httpMethod = "POST"
-            req.assumesHTTP3Capable = (endpointURL.scheme?.lowercased() == "https")
-            if !payload.apiKey.isEmpty && endpointURL.scheme?.lowercased() == "https" {
-                req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
-            }
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            req.setValue("Jarvis Desktop", forHTTPHeaderField: "X-Title")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
-            return req
         }
 
         var activeCaps = caps
         let initialReq = try makeStreamingRequest(for: activeCaps)
         var (status, chunkStream) = try await LLMNetworking.streamData(for: initialReq)
-        if (status == 400 || status == 422) && (activeCaps.forceToolChoice || activeCaps.includeReasoningEffort) {
+        if (status == 400 || status == 422) && (activeCaps.forceToolChoice || activeCaps.includeReasoningEffort || activeCaps.includeThinkingToggle) {
             _ = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
             let relaxed = EndpointCapabilities(
                 forceToolChoice: false,
                 includeReasoningEffort: false,
+                includeThinkingToggle: false,
                 supportsStreaming: true
             )
             capLock.withLock {
@@ -198,6 +259,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 capabilities[key] = EndpointCapabilities(
                     forceToolChoice: false,
                     includeReasoningEffort: false,
+                    includeThinkingToggle: false,
                     supportsStreaming: false
                 )
             }
@@ -206,12 +268,13 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         guard (200..<300).contains(status) else {
             let errBytes = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
             let errText = LLMNetworking.scrubErrorBody(String(decoding: errBytes, as: UTF8.self), secretKey: payload.apiKey)
-            throw LLMClientError.httpError(status, errText)
+            throw LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText, isLocal: isLocal))
         }
 
         var sseDecoder = SSELineDecoder()
         var scanner = StreamingActionScanner()
         var sayScanner = StreamingSayScanner()
+        var ignoreScanner = StreamingIgnoreFlagScanner()
         var argBuffer = ""
         var textBuffer = ""
         var usage: LLMTokenUsage?
@@ -221,12 +284,11 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 return
             }
 
-            if let errObj = root["error"] as? [String: Any] {
-                let msg = (errObj["message"] as? String) ?? "Custom provider stream error"
-                throw LLMClientError.invalidResponse(LLMNetworking.scrubErrorBody(msg, secretKey: payload.apiKey))
+            if let streamErr = Self.parseStreamError(from: root, secretKey: payload.apiKey) {
+                throw streamErr
             }
 
-            if let u = Self.parseUsage(from: root, modelID: payload.modelID, isLocalEndpoint: isLocal) {
+            if let u = Self.parseUsage(from: root, modelID: payload.modelID, isLocalEndpoint: isLocal, endpointURL: endpointURL) {
                 usage = u
             }
 
@@ -239,6 +301,9 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                         if let fn = tc["function"] as? [String: Any],
                            let argChunk = fn["arguments"] as? String {
                             argBuffer += argChunk
+                            if let ignoreFlag = ignoreScanner.feed(argChunk) {
+                                onIgnoreKnown(ignoreFlag)
+                            }
                             for step in scanner.feed(argChunk) {
                                 onActionReady(step)
                             }
@@ -290,30 +355,98 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         )
     }
 
+    static func parseStreamError(from root: [String: Any], secretKey: String) -> LLMClientError? {
+        guard let errObj = root["error"] as? [String: Any] else { return nil }
+        let rawMsg = (errObj["message"] as? String) ?? "Custom provider stream error"
+        let cleanedMsg = LLMNetworking.scrubErrorBody(rawMsg, secretKey: secretKey)
+        let rawType = (errObj["type"] as? String)?.lowercased() ?? ""
+        let rawCodeStr = (errObj["code"] as? String)?.lowercased() ?? ""
+        let rawCodeInt = (errObj["code"] as? NSNumber)?.intValue
+        let lowMsg = cleanedMsg.lowercased()
+
+        let errType: String
+        if rawCodeInt == 401 || rawType == "authentication_error" || rawCodeStr == "invalid_api_key" {
+            errType = "authentication_error"
+        } else if rawCodeInt == 402 || rawType == "billing_error" || rawCodeStr == "insufficient_quota"
+            || LLMRetryPolicy.bodySaysDoNotRetry(cleanedMsg) {
+            errType = "billing_error"
+        } else if rawCodeInt == 403 || rawType == "permission_error" {
+            errType = "permission_error"
+        } else if rawCodeInt == 429 || rawType == "rate_limit_error" || rawCodeStr.contains("rate_limit") {
+            errType = "rate_limit_error"
+        } else if rawCodeInt == 503 || rawCodeInt == 529 || rawType == "overloaded_error" || lowMsg.contains("overloaded") {
+            errType = "overloaded_error"
+        } else if rawCodeInt == 408 || rawCodeInt == 504 || rawType == "timeout_error" || rawCodeStr.contains("timeout") {
+            errType = "timeout_error"
+        } else if rawCodeInt == 400 || rawCodeInt == 422 || rawType == "invalid_request_error" {
+            errType = "invalid_request_error"
+        } else if let code = rawCodeInt, code >= 500 {
+            errType = "api_error"
+        } else if !rawType.isEmpty {
+            errType = rawType
+        } else if !rawCodeStr.isEmpty {
+            errType = rawCodeStr
+        } else {
+            errType = "api_error"
+        }
+        return .serverStreamError(type: errType, message: cleanedMsg)
+    }
+
+    func makeURLRequest(
+        payload: LLMRequestPayload,
+        endpointURL: URL,
+        forceToolChoice: Bool = true,
+        includeReasoningEffort: Bool = true,
+        includeThinkingToggle: Bool = true,
+        isLocal: Bool = false,
+        streaming: Bool = false
+    ) throws -> URLRequest {
+        var body = buildRequestBody(
+            payload,
+            forceToolChoice: forceToolChoice,
+            includeReasoningEffort: includeReasoningEffort,
+            includeThinkingToggle: includeThinkingToggle,
+            isLocal: isLocal
+        )
+        if streaming {
+            body["stream"] = true
+        }
+        var req = URLRequest(url: endpointURL)
+        req.httpMethod = "POST"
+        req.assumesHTTP3Capable = (endpointURL.scheme?.lowercased() == "https")
+        if Self.shouldAttachBearerKey(payload.apiKey, scheme: endpointURL.scheme, isLocal: isLocal) {
+            req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if streaming {
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        }
+        req.setValue(OpenRouterCatalog.appTitle, forHTTPHeaderField: "X-Title")
+        req.setValue(OpenRouterCatalog.appReferer, forHTTPHeaderField: "HTTP-Referer")
+        req.httpBody = try LLMNetworking.serializeRequestBody(body)
+        return req
+    }
+
     private func sendRequest(
         payload: LLMRequestPayload,
         endpointURL: URL,
         forceToolChoice: Bool,
         includeReasoningEffort: Bool,
+        includeThinkingToggle: Bool,
         isLocal: Bool
     ) async throws -> (data: Data, status: Int) {
-        let body = buildRequestBody(
-            payload,
+        let req = try makeURLRequest(
+            payload: payload,
+            endpointURL: endpointURL,
             forceToolChoice: forceToolChoice,
             includeReasoningEffort: includeReasoningEffort,
-            isLocal: isLocal
+            includeThinkingToggle: includeThinkingToggle,
+            isLocal: isLocal,
+            streaming: false
         )
-        var req = URLRequest(url: endpointURL)
-        req.httpMethod = "POST"
-        req.assumesHTTP3Capable = (endpointURL.scheme?.lowercased() == "https")
-        if !payload.apiKey.isEmpty && endpointURL.scheme?.lowercased() == "https" {
-            req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
-        }
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Jarvis Desktop", forHTTPHeaderField: "X-Title")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
 
         let (data, response) = try await session.data(for: req)
+        LLMRetryContext.record(response: response)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         return (data, status)
     }
@@ -322,6 +455,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         _ payload: LLMRequestPayload,
         forceToolChoice: Bool = true,
         includeReasoningEffort: Bool = true,
+        includeThinkingToggle: Bool = true,
         isLocal: Bool = false
     ) -> [String: Any] {
         var apiMessages: [[String: Any]] = [
@@ -386,13 +520,17 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         if includeReasoningEffort, let effort = payload.reasoningEffort.customOpenAIValue(isLocal: isLocal) {
             body["reasoning_effort"] = effort
         }
+        if includeThinkingToggle && payload.reasoningEffort == .lowest && ModelCoordinateSpace.supportsThinkingToggle(modelID: payload.modelID) {
+            body["chat_template_kwargs"] = ["enable_thinking": false]
+        }
         return body
     }
 
     public func parseChatCompletionsResponse(
         _ data: Data,
         modelID: String,
-        isLocalEndpoint: Bool = false
+        isLocalEndpoint: Bool = false,
+        endpointURL: URL? = nil
     ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?) {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = root["choices"] as? [[String: Any]],
@@ -400,7 +538,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             throw LLMClientError.invalidResponse("Missing choices[0].message in Chat Completions response")
         }
 
-        let usage = Self.parseUsage(from: root, modelID: modelID, isLocalEndpoint: isLocalEndpoint)
+        let usage = Self.parseUsage(from: root, modelID: modelID, isLocalEndpoint: isLocalEndpoint, endpointURL: endpointURL)
 
         if let toolCalls = message["tool_calls"] as? [[String: Any]] {
             for tc in toolCalls {
@@ -430,7 +568,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
     private static func parseUsage(
         from root: [String: Any],
         modelID: String,
-        isLocalEndpoint: Bool
+        isLocalEndpoint: Bool,
+        endpointURL: URL?
     ) -> LLMTokenUsage? {
         guard let u = root["usage"] as? [String: Any] else { return nil }
         let totalIn = (u["prompt_tokens"] as? NSNumber)?.intValue ?? 0
@@ -438,7 +577,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         let cachedRead = (details?["cached_tokens"] as? NSNumber)?.intValue ?? 0
         let uncachedIn = max(0, totalIn - cachedRead)
         let output = (u["completion_tokens"] as? NSNumber)?.intValue ?? 0
-        let usd = JarvisPrompts.estimateCostUSD(
+        let usd = LLMTokenUsage.openRouterCost(in: u, endpointURL: endpointURL) ?? JarvisPrompts.estimateCostUSD(
             modelID: modelID,
             uncachedInput: uncachedIn,
             cachedRead: cachedRead,
