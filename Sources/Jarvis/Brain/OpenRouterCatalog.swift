@@ -3,6 +3,12 @@ import Foundation
 enum OpenRouterCatalog {
     static let baseURL = "https://openrouter.ai/api/v1"
     static let defaultModel = "anthropic/claude-haiku-5.5"
+    static let appTitle = "Benson"
+    static let appReferer = "https://github.com/kenveroworks/benson"
+
+    static func usesAnthropicMessagesAPI(modelID: String) -> Bool {
+        modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("anthropic/")
+    }
 
     struct Model: Identifiable, Equatable, Sendable {
         let id: String
@@ -47,9 +53,12 @@ enum OpenRouterCatalog {
 
     static func fetch() async throws -> [Model] {
         guard let url = URL(string: baseURL + "/models") else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.setValue(appTitle, forHTTPHeaderField: "X-Title")
+        req.setValue(appReferer, forHTTPHeaderField: "HTTP-Referer")
         let session = LLMNetworking.makeHardenedSession(requestTimeout: 12, resourceTimeout: 20)
         defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(from: url)
+        let (data, response) = try await session.data(for: req)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         let catalog = try models(from: data)
         guard !catalog.isEmpty else { throw URLError(.cannotParseResponse) }
