@@ -41,9 +41,11 @@ open build/Benson.app
 ```
 
 1. Click **Benson** in the menu bar.
-2. Open **Model & API key** to select Anthropic, OpenAI or a custom endpoint. Use **Try demo** to preview Benson offline.
+2. Open **Model & API key** to select Anthropic, OpenAI, OpenRouter or a custom endpoint. Use **Try demo** to preview Benson offline.
 3. Open **Privacy & permissions** to grant **Microphone**, **Accessibility**, and **Screen Recording** permissions.
 4. Say **"Benson, open YouTube"** or press **`Option + Space`** to type.
+
+Under **OpenRouter**, save an [OpenRouter API key](https://openrouter.ai/settings/keys) and search by name or model ID. The list shows interactive models with image input and tool calling. The selected model handles all tiers. The public catalog loads without a key. Existing **Custom** configurations still work and keep their own key, so enter your key again if you switch from Custom to the new tab.
 
 > Tip: Create a self-signed code-signing certificate named `Benson Local Dev` in Keychain Access so `./scripts/build_app.sh` preserves macOS Accessibility, Screen Recording, and Keychain permissions across rebuilds. Without it, ad-hoc signing asks you to re-grant permissions after updates.
 
