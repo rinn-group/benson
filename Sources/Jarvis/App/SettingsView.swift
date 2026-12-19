@@ -74,6 +74,7 @@ public struct SettingsView: View {
                     switch page {
                     case .none:
                         commandBox
+                        commandShortcutWarning
                         listeningStatusBanner
                         if let updateTag = appState.availableUpdateTag {
                             updateBanner(tag: updateTag)
@@ -293,9 +294,11 @@ public struct SettingsView: View {
                     Button(action: onOpenNotchBar) {
                         Label("Command bar", systemImage: "rectangle.topthird.inset.filled")
                     }
-                    Text(appState.notchBarHotkey.displayName)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    if let name = appState.commandShortcut.name {
+                        Text(name)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 Button {
@@ -1348,6 +1351,16 @@ public struct SettingsView: View {
         }
     }
 
+    @ViewBuilder
+    private var commandShortcutWarning: some View {
+        if let warning = appState.commandShortcut.warning {
+            Text(warning)
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var permissions: some View {
         card("Permissions") {
             HStack(spacing: 6) {
@@ -1401,7 +1414,7 @@ public struct SettingsView: View {
                 }
             }
             if !appState.permissions.inputMonitoring {
-                Text("Esc twice and push-to-talk need Input Monitoring (or Accessibility). The command bar shortcut and \(appState.abortHotkey == .doubleEscOnly ? "the Stop button" : "the abort key") work without it.")
+                Text("Esc twice and push-to-talk need Input Monitoring (or Accessibility). You can still use the Stop button.")
                     .font(.caption2)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2034,7 +2047,8 @@ public struct SettingsView: View {
             }
             .labelsHidden()
         }
-        AlwaysShowTypeBarToggleRow(hotkeyName: appState.notchBarHotkey.displayName)
+        commandShortcutWarning
+        AlwaysShowTypeBarToggleRow(hotkeyName: appState.commandShortcut.name)
         HStack(spacing: 8) {
             Text("Abort Key")
                 .frame(width: 84, alignment: .leading)
