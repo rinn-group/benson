@@ -11,12 +11,13 @@ public struct SettingsView: View {
     private let onQuit: (() -> Void)?
 
     private enum FocusField: Hashable {
-        case anthropicKey, openAIKey, customBaseURL, customModelID, customKey, jevKey, geminiDecisionKey, groqKey
+        case anthropicKey, openAIKey, openRouterKey, customBaseURL, customModelID, customKey, jevKey, geminiDecisionKey, groqKey
         case wakeWord, manualCommand, newBlockedApp, cdpPort
     }
 
     @FocusState private var focusedField: FocusField?
     @State private var openAIInput: String = ""
+    @State private var openRouterInput = ""
     @State private var anthropicInput: String = ""
     @State private var customKeyInput: String = ""
     @State private var jevKeyInput: String = ""
@@ -113,6 +114,7 @@ public struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .bensonSettingsPopoverClosed)) { _ in
             page = nil
             openAIInput = ""
+            openRouterInput = ""
             anthropicInput = ""
             customKeyInput = ""
             jevKeyInput = ""
@@ -298,6 +300,8 @@ public struct SettingsView: View {
         switch destination {
         case .model:
             switch appState.providerChoice {
+            case .openRouter:
+                return appState.hasOpenRouterKey ? appState.openRouterModelID : "Add OpenRouter key"
             case .custom:
                 return PanelPage.customModelSummary(
                     baseURL: appState.customBaseURL, model: appState.customModelID, hasKey: appState.hasCustomKey
@@ -384,17 +388,21 @@ public struct SettingsView: View {
             Picker("Provider", selection: $appState.providerChoice) {
                 Text("Anthropic").tag(LLMProviderChoice.anthropic)
                 Text("OpenAI").tag(LLMProviderChoice.openAI)
-                Text("Custom / Local").tag(LLMProviderChoice.custom)
+                Text("OpenRouter").tag(LLMProviderChoice.openRouter)
+                Text("Custom").tag(LLMProviderChoice.custom)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .onChange(of: appState.providerChoice) { _, _ in
                 keyStatusNote = ""
+                openRouterInput = ""
                 dismissFocus()
             }
 
             if appState.providerChoice == .custom {
                 customEndpoint
+            } else if appState.providerChoice == .openRouter {
+                openRouterSettings
             } else {
                 if appState.providerChoice == .openAI {
                     HStack(spacing: 6) {
@@ -495,6 +503,41 @@ public struct SettingsView: View {
         }
     }
 
+    private var openRouterSettings: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            keyRow(
+                label: "API key",
+                placeholder: "sk-or-v1-…",
+                field: .openRouterKey,
+                isSaved: appState.hasOpenRouterKey,
+                input: $openRouterInput,
+                onSave: {
+                    guard !openRouterInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                    let status = KeychainStore.saveWithStatus(openRouterInput, for: .openRouter)
+                    guard status == errSecSuccess else {
+                        keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
+                        return
+                    }
+                    openRouterInput = ""
+                    keyStatusNote = ""
+                    appState.refreshKeychainStatus()
+                    dismissFocus()
+                },
+                onClear: {
+                    let removed = KeychainStore.delete(.openRouter)
+                    keyStatusNote = removed ? "" : "Could not remove OpenRouter key."
+                    appState.refreshKeychainStatus()
+                    dismissFocus()
+                }
+            )
+            if !appState.hasOpenRouterKey, let url = URL(string: "https://openrouter.ai/settings/keys") {
+                Link("Get an OpenRouter key", destination: url).font(.caption)
+            }
+            Divider()
+            OpenRouterModelPicker(selection: $appState.openRouterModelID)
+        }
+    }
+
     private func keyRow(
         label: String,
         placeholder: String,
@@ -539,7 +582,6 @@ public struct SettingsView: View {
                 presetChip("Ollama", url: "http://localhost:11434/v1", model: "qwen2.5vl:7b")
                 presetChip("LM Studio", url: "http://localhost:1234/v1", model: "local-model")
                 presetChip("MLX", url: "http://localhost:8080/v1", model: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit")
-                presetChip("OpenRouter", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-haiku-5-5")
                 Spacer()
                 Button {
                     detectOllamaModels()
